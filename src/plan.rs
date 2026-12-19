@@ -1,0 +1,67 @@
+use serde::Deserialize;
+use serde_json::Value;
+use std::fmt;
+use std::path::Path;
+
+/// One tool call inside a plan.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolCall {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+/// A plan: an ordered list of tool calls, usually produced by a model or
+/// written by hand for a test.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Plan {
+    #[serde(default)]
+    pub name: String,
+    pub steps: Vec<ToolCall>,
+}
+
+#[derive(Debug)]
+pub enum PlanError {
+    Io(std::io::Error),
+    Parse(serde_json::Error),
+    Empty,
+    MissingTool(usize),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanError::Io(e) => write!(f, "cannot read plan: {e}"),
+            PlanError::Parse(e) => write!(f, "invalid plan JSON: {e}"),
+            PlanError::Empty => write!(f, "plan has no steps"),
+            PlanError::MissingTool(i) => write!(f, "step {i} has an empty tool name"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl Plan {
+    pub fn from_str(text: &str) -> Result<Plan, PlanError> {
+        let plan: Plan = serde_json::from_str(text).map_err(PlanError::Parse)?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Plan, PlanError> {
+        let text = std::fs::read_to_string(path).map_err(PlanError::Io)?;
+        Plan::from_str(&text)
+    }
+
+    fn validate(&self) -> Result<(), PlanError> {
+        if self.steps.is_empty() {
+            return Err(PlanError::Empty);
+        }
+        for (i, step) in self.steps.iter().enumerate() {
+            if step.tool.trim().is_empty() {
+                return Err(PlanError::MissingTool(i));
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,131 @@
+use anvil::plan::Plan;
+use anvil::policy::Policy;
+use anvil::runtime::Runtime;
+use anvil::tools::builtin_tools;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn usage() -> &'static str {
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>]\n  anvil tools\n"
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        Some("tools") => {
+            let reg = builtin_tools();
+            for spec in reg.specs() {
+                println!(
+                    "{:<14} {:<10} {}",
+                    spec.name,
+                    spec.permission.as_str(),
+                    spec.description
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Some("run") => run_cmd(&args[1..]),
+        _ => {
+            eprint!("{usage}", usage = usage());
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_cmd(args: &[String]) -> ExitCode {
+    let mut plan_path: Option<PathBuf> = None;
+    let mut workspace: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut trace_path: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => {
+                i += 1;
+                workspace = args.get(i).map(PathBuf::from);
+            }
+            "--policy" => {
+                i += 1;
+                policy_path = args.get(i).map(PathBuf::from);
+            }
+            "--trace" => {
+                i += 1;
+                trace_path = args.get(i).map(PathBuf::from);
+            }
+            other if plan_path.is_none() && !other.starts_with("--") => {
+                plan_path = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let plan_path = match plan_path {
+        Some(p) => p,
+        None => {
+            eprintln!("missing plan file\n{usage}", usage = usage());
+            return ExitCode::from(2);
+        }
+    };
+    let workspace = workspace.unwrap_or_else(|| PathBuf::from("."));
+
+    let plan = match Plan::from_file(&plan_path) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let policy = match &policy_path {
+        Some(p) => match Policy::from_file(p) {
+            Ok(pol) => pol,
+            Err(e) => {
+                eprintln!("cannot load policy: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Policy::default(),
+    };
+
+    let runtime = match Runtime::new(builtin_tools(), &workspace, policy) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cannot open workspace: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let summary = runtime.run(&plan, trace_path.as_deref());
+    for outcome in &summary.outcomes {
+        println!(
+            "step {} {:<14} {:<12} {:>8.2} ms{}",
+            outcome.step,
+            outcome.tool,
+            outcome.status.as_str(),
+            outcome.latency_ms,
+            outcome
+                .detail
+                .as_ref()
+                .map(|d| format!("  ({d})"))
+                .unwrap_or_default()
+        );
+    }
+    println!(
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {:.2} ms total",
+        summary.run_id,
+        summary.steps_total,
+        summary.steps_ok,
+        summary.steps_denied,
+        summary.steps_failed,
+        summary.total_latency_ms
+    );
+    if summary.steps_failed > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
