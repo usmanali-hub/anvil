@@ -14,6 +14,7 @@ pub enum StepStatus {
     Ok,
     Denied,
     Failed,
+    Timeout,
     UnknownTool,
 }
 
@@ -23,6 +24,7 @@ impl StepStatus {
             StepStatus::Ok => "ok",
             StepStatus::Denied => "denied",
             StepStatus::Failed => "failed",
+            StepStatus::Timeout => "timeout",
             StepStatus::UnknownTool => "unknown_tool",
         }
     }
@@ -48,6 +50,7 @@ pub struct RunSummary {
     pub steps_ok: usize,
     pub steps_denied: usize,
     pub steps_failed: usize,
+    pub steps_timeout: usize,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
 }
@@ -67,8 +70,8 @@ impl Runtime {
         })
     }
 
-    /// Execute a plan. Denied and failed steps are recorded and the run
-    /// continues; one bad step never aborts the plan.
+    /// Execute a plan. Denied, failed, and timed-out steps are recorded
+    /// and the run continues; one bad step never aborts the plan.
     pub fn run(&self, plan: &Plan, trace_path: Option<&Path>) -> RunSummary {
         let run_id = format!(
             "run-{}",
@@ -108,7 +111,11 @@ impl Runtime {
             .iter()
             .filter(|o| o.status == StepStatus::Denied)
             .count();
-        let steps_failed = outcomes.len() - steps_ok - steps_denied;
+        let steps_timeout = outcomes
+            .iter()
+            .filter(|o| o.status == StepStatus::Timeout)
+            .count();
+        let steps_failed = outcomes.len() - steps_ok - steps_denied - steps_timeout;
         RunSummary {
             run_id,
             plan_name: plan.name.clone(),
@@ -116,6 +123,7 @@ impl Runtime {
             steps_ok,
             steps_denied,
             steps_failed,
+            steps_timeout,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
         }
@@ -154,9 +162,12 @@ impl Runtime {
                 )),
             );
         }
-        match tool.run(&call.args, &self.sandbox, &self.policy) {
+        match tool.run(&call.args, &self.sandbox, &self.policy, call.timeout_ms) {
             Ok(value) => done(StepStatus::Ok, Some(value), None),
             Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m)),
+            Err(e @ ToolError::Timeout(_)) => {
+                done(StepStatus::Timeout, None, Some(e.to_string()))
+            }
             Err(e) => done(StepStatus::Failed, None, Some(e.to_string())),
         }
     }

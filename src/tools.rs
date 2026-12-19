@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -54,7 +55,16 @@ pub type ToolResult = Result<Value, ToolError>;
 
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
-    fn run(&self, args: &Value, sandbox: &Sandbox, policy: &Policy) -> ToolResult;
+    /// `step_timeout_ms` is the plan step's optional timeout. Tools that
+    /// can be interrupted (run_command) enforce it; the rest ignore it
+    /// and rely on their own caps.
+    fn run(
+        &self,
+        args: &Value,
+        sandbox: &Sandbox,
+        policy: &Policy,
+        step_timeout_ms: Option<u64>,
+    ) -> ToolResult;
 }
 
 fn get_str<'a>(args: &'a Value, field: &str) -> Result<&'a str, ToolError> {
@@ -94,7 +104,7 @@ impl Tool for ReadFile {
         }
     }
 
-    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy) -> ToolResult {
+    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy, _step_timeout_ms: Option<u64>) -> ToolResult {
         validate_args(&self.spec(), args)?;
         let path = sandbox
             .resolve(get_str(args, "path")?)
@@ -132,7 +142,7 @@ impl Tool for WriteFile {
         }
     }
 
-    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy) -> ToolResult {
+    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy, _step_timeout_ms: Option<u64>) -> ToolResult {
         validate_args(&self.spec(), args)?;
         let rel = get_str(args, "path")?;
         let content = get_str(args, "content")?;
@@ -166,7 +176,7 @@ impl Tool for ListDir {
         }
     }
 
-    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy) -> ToolResult {
+    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy, _step_timeout_ms: Option<u64>) -> ToolResult {
         let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
         let dir = if rel == "." {
             sandbox.root().to_path_buf()
@@ -189,6 +199,220 @@ impl Tool for ListDir {
     }
 }
 
+// ---------- search_text ----------
+
+/// Files larger than this are skipped (counted, never read).
+pub const SEARCH_MAX_FILE_BYTES: u64 = 1_048_576; // 1 MiB
+/// Hard ceiling on files visited in one search.
+pub const SEARCH_MAX_FILES_SCANNED: usize = 5_000;
+/// Default number of matching lines returned.
+pub const SEARCH_DEFAULT_MAX_RESULTS: usize = 100;
+/// Hard ceiling on returned matches, whatever the caller asks for.
+pub const SEARCH_HARD_MAX_RESULTS: usize = 1_000;
+/// Matching line text is truncated to this many characters in results.
+pub const SEARCH_LINE_TEXT_CAP: usize = 200;
+
+pub struct SearchText;
+
+impl Tool for SearchText {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "search_text",
+            description: "Search a literal string across text files under a workspace directory; returns matching paths and line numbers",
+            permission: Permission::ReadOnly,
+            args: vec![
+                ArgSpec {
+                    name: "query",
+                    kind: "string",
+                    required: true,
+                    description: "Literal string to search for (not a regex)",
+                },
+                ArgSpec {
+                    name: "path",
+                    kind: "string",
+                    required: false,
+                    description: "Directory relative to the workspace (default: root)",
+                },
+                ArgSpec {
+                    name: "case_insensitive",
+                    kind: "boolean",
+                    required: false,
+                    description: "Match case-insensitively (default: false)",
+                },
+                ArgSpec {
+                    name: "max_results",
+                    kind: "integer",
+                    required: false,
+                    description: "Max matching lines to return (default 100, hard cap 1000)",
+                },
+            ],
+        }
+    }
+
+    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy, _step_timeout_ms: Option<u64>) -> ToolResult {
+        validate_args(&self.spec(), args)?;
+        let query = get_str(args, "query")?;
+        if query.is_empty() {
+            return Err(ToolError::BadArgs("query must not be empty".to_string()));
+        }
+        let rel = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let base = if rel == "." {
+            sandbox.root().to_path_buf()
+        } else {
+            sandbox.resolve(rel).map_err(ToolError::Denied)?
+        };
+        let case_insensitive = args
+            .get("case_insensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let max_results = args
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, SEARCH_HARD_MAX_RESULTS))
+            .unwrap_or(SEARCH_DEFAULT_MAX_RESULTS);
+
+        let needle = if case_insensitive {
+            query.to_lowercase()
+        } else {
+            query.to_string()
+        };
+
+        let mut stats = SearchStats::default();
+        let mut matches: Vec<Value> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
+        collect_files(&base, sandbox.root(), &mut files, &mut stats);
+        files.sort();
+
+        for file in &files {
+            if stats.files_scanned >= SEARCH_MAX_FILES_SCANNED {
+                stats.scan_capped = true;
+                break;
+            }
+            search_file(
+                file,
+                sandbox.root(),
+                &needle,
+                case_insensitive,
+                max_results,
+                &mut matches,
+                &mut stats,
+            );
+        }
+
+        Ok(json!({
+            "query": query,
+            "path": rel,
+            "case_insensitive": case_insensitive,
+            "matches": matches,
+            "total_matches": stats.total_matches,
+            "returned": matches.len(),
+            "truncated": stats.total_matches > matches.len(),
+            "files_scanned": stats.files_scanned,
+            "files_skipped_binary": stats.skipped_binary,
+            "files_skipped_too_large": stats.skipped_too_large,
+            "files_skipped_symlink_escape": stats.skipped_symlink_escape,
+            "scan_capped": stats.scan_capped,
+            "max_file_bytes": SEARCH_MAX_FILE_BYTES,
+            "max_results": max_results,
+        }))
+    }
+}
+
+#[derive(Default)]
+struct SearchStats {
+    total_matches: usize,
+    files_scanned: usize,
+    skipped_binary: usize,
+    skipped_too_large: usize,
+    skipped_symlink_escape: usize,
+    scan_capped: bool,
+}
+
+/// Walk `dir` collecting regular files. Symlinked directories are never
+/// followed; symlinked files are checked against the sandbox root and
+/// skipped if they escape it.
+fn collect_files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>, stats: &mut SearchStats) {
+    let read = match std::fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    let mut entries: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    entries.sort();
+    for path in entries {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            match path.canonicalize() {
+                Ok(real) if real.starts_with(root) && real.is_file() => out.push(real),
+                _ => stats.skipped_symlink_escape += 1,
+            }
+        } else if meta.is_dir() {
+            collect_files(&path, root, out, stats);
+        } else if meta.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn search_file(
+    file: &Path,
+    root: &Path,
+    needle: &str,
+    case_insensitive: bool,
+    max_results: usize,
+    matches: &mut Vec<Value>,
+    stats: &mut SearchStats,
+) {
+    let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+    if size > SEARCH_MAX_FILE_BYTES {
+        stats.skipped_too_large += 1;
+        return;
+    }
+    let bytes = match std::fs::read(file) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    stats.files_scanned += 1;
+    // Binary heuristic: a NUL byte in the first 8 KiB, or invalid UTF-8.
+    let probe = &bytes[..bytes.len().min(8192)];
+    if probe.contains(&0) {
+        stats.skipped_binary += 1;
+        return;
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(t) => t,
+        Err(_) => {
+            stats.skipped_binary += 1;
+            return;
+        }
+    };
+    let rel_path = file
+        .strip_prefix(root)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    for (idx, line) in text.lines().enumerate() {
+        let hit = if case_insensitive {
+            line.to_lowercase().contains(needle)
+        } else {
+            line.contains(needle)
+        };
+        if hit {
+            stats.total_matches += 1;
+            if matches.len() < max_results {
+                let preview: String = line.chars().take(SEARCH_LINE_TEXT_CAP).collect();
+                matches.push(json!({
+                    "path": rel_path,
+                    "line": idx + 1,
+                    "text": preview,
+                }));
+            }
+        }
+    }
+}
+
 // ---------- run_command ----------
 
 pub struct RunCommand;
@@ -208,10 +432,15 @@ impl Tool for RunCommand {
         }
     }
 
-    fn run(&self, args: &Value, sandbox: &Sandbox, policy: &Policy) -> ToolResult {
+    fn run(&self, args: &Value, sandbox: &Sandbox, policy: &Policy, step_timeout_ms: Option<u64>) -> ToolResult {
         validate_args(&self.spec(), args)?;
         let command = get_str(args, "command")?;
-        run_with_timeout(command, sandbox.root(), policy.command_timeout_ms, policy.output_cap_bytes)
+        // The policy timeout is a hard ceiling; a step may only tighten it.
+        let timeout_ms = match step_timeout_ms {
+            Some(step) => step.min(policy.command_timeout_ms),
+            None => policy.command_timeout_ms,
+        };
+        run_with_timeout(command, sandbox.root(), timeout_ms, policy.output_cap_bytes)
     }
 }
 
@@ -219,7 +448,7 @@ impl Tool for RunCommand {
 /// stdout+stderr at `cap` bytes each and reports truncation.
 pub fn run_with_timeout(
     command: &str,
-    cwd: &std::path::Path,
+    cwd: &Path,
     timeout_ms: u64,
     cap: usize,
 ) -> ToolResult {
@@ -312,6 +541,7 @@ pub fn builtin_tools() -> ToolRegistry {
     reg.register(Box::new(ReadFile));
     reg.register(Box::new(WriteFile));
     reg.register(Box::new(ListDir));
+    reg.register(Box::new(SearchText));
     reg.register(Box::new(RunCommand));
     reg
 }

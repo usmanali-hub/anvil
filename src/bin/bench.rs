@@ -1,11 +1,18 @@
-//! Tool-call overhead benchmark. Measures end-to-end step latency through
-//! the full runtime path (registry lookup, policy gate, sandbox resolve,
-//! tool execution, trace record construction) for read_file and list_dir.
+//! Benchmarks.
+//!
+//! 1. Tool-call overhead: end-to-end step latency through the full
+//!    runtime path (registry lookup, policy gate, sandbox resolve,
+//!    tool execution, trace record construction) for read_file and
+//!    list_dir.
+//! 2. search_text over a generated file tree, against a `grep -r`
+//!    baseline on the same tree (same needle, same files), when grep
+//!    is available.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
+use std::path::PathBuf;
 use std::time::Instant;
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -14,6 +21,12 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     }
     let idx = ((p / 100.0) * (sorted.len() - 1) as f64).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+fn stats(mut latencies: Vec<f64>) -> (f64, f64, f64) {
+    latencies.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let mean = latencies.iter().sum::<f64>() / latencies.len() as f64;
+    (mean, percentile(&latencies, 50.0), percentile(&latencies, 95.0))
 }
 
 fn bench_tool(tool: &str, args_json: &str, n: usize) -> (f64, f64, f64) {
@@ -34,9 +47,87 @@ fn bench_tool(tool: &str, args_json: &str, n: usize) -> (f64, f64, f64) {
         assert_eq!(summary.steps_ok, 1, "bench step failed for {tool}");
         latencies_us.push(elapsed);
     }
-    latencies_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let mean = latencies_us.iter().sum::<f64>() / latencies_us.len() as f64;
-    (mean, percentile(&latencies_us, 50.0), percentile(&latencies_us, 95.0))
+    stats(latencies_us)
+}
+
+/// Generate a tree of `dirs` x `files_per_dir` text files, each with
+/// `lines` lines; roughly one line in twenty contains the needle.
+fn build_search_tree(root: &PathBuf, dirs: usize, files_per_dir: usize, lines: usize) -> usize {
+    let _ = std::fs::remove_dir_all(root);
+    let mut total_files = 0;
+    for d in 0..dirs {
+        let dir = root.join(format!("dir{d:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..files_per_dir {
+            let mut content = String::new();
+            for l in 0..lines {
+                if (d * files_per_dir + f + l) % 20 == 0 {
+                    content.push_str("the anvil-needle marks this line\n");
+                } else {
+                    content.push_str("ordinary filler text for the search benchmark\n");
+                }
+            }
+            std::fs::write(dir.join(format!("file{f:03}.txt")), content).unwrap();
+            total_files += 1;
+        }
+    }
+    total_files
+}
+
+fn bench_search() {
+    let ws = std::env::temp_dir().join("anvil-bench-search-ws");
+    let (dirs, files_per_dir, lines) = (10, 20, 50);
+    let total_files = build_search_tree(&ws, dirs, files_per_dir, lines);
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+    let plan = Plan::from_str(
+        r#"{"name":"bench-search","steps":[{"tool":"search_text","args":{"query":"anvil-needle","max_results":1000}}]}"#,
+    )
+    .unwrap();
+
+    // One warm run to report the match count, then timed runs.
+    let warm = runtime.run(&plan, None);
+    let total_matches = warm.outcomes[0].result.as_ref().unwrap()["total_matches"]
+        .as_u64()
+        .unwrap();
+    let runs = 100;
+    let mut latencies_ms: Vec<f64> = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let started = Instant::now();
+        let summary = runtime.run(&plan, None);
+        assert_eq!(summary.steps_ok, 1, "search bench step failed");
+        latencies_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let (mean, p50, p95) = stats(latencies_ms);
+    println!(
+        "\nsearch_text over {total_files} files x {lines} lines ({total_matches} matching lines), {runs} runs, full runtime path"
+    );
+    println!("search_text  mean {mean:>8.2} ms   p50 {p50:>8.2} ms   p95 {p95:>8.2} ms");
+
+    // Baseline: grep -r on the same tree, same needle. Process spawn is
+    // included in grep's number and not in search_text's (in-process),
+    // which favours search_text; stated here so the comparison is read
+    // honestly.
+    let grep_runs = 100;
+    let mut grep_ms: Vec<f64> = Vec::new();
+    for _ in 0..grep_runs {
+        let started = Instant::now();
+        let out = std::process::Command::new("grep")
+            .args(["-r", "-l", "anvil-needle"])
+            .arg(&ws)
+            .output();
+        match out {
+            Ok(_) => grep_ms.push(started.elapsed().as_secs_f64() * 1000.0),
+            Err(_) => break,
+        }
+    }
+    if grep_ms.is_empty() {
+        println!("grep baseline: grep not available on this machine, skipped");
+    } else {
+        let (gmean, gp50, gp95) = stats(grep_ms);
+        println!(
+            "grep -r -l   mean {gmean:>8.2} ms   p50 {gp50:>8.2} ms   p95 {gp95:>8.2} ms   (includes process spawn; search_text runs in-process)"
+        );
+    }
 }
 
 fn main() {
@@ -49,4 +140,5 @@ fn main() {
         let (mean, p50, p95) = bench_tool(tool, args, n);
         println!("{tool:<12} mean {mean:>8.2} us   p50 {p50:>8.2} us   p95 {p95:>8.2} us");
     }
+    bench_search();
 }

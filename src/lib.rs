@@ -7,6 +7,7 @@
 
 pub mod plan;
 pub mod policy;
+pub mod report;
 pub mod runtime;
 pub mod sandbox;
 pub mod tools;

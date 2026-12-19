@@ -1,12 +1,13 @@
 use anvil::plan::Plan;
 use anvil::policy::Policy;
+use anvil::report;
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>]\n  anvil tools\n"
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>]\n  anvil report <trace.jsonl>\n  anvil tools\n"
 }
 
 fn main() -> ExitCode {
@@ -25,8 +26,29 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("run") => run_cmd(&args[1..]),
+        Some("report") => report_cmd(&args[1..]),
         _ => {
             eprint!("{usage}", usage = usage());
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn report_cmd(args: &[String]) -> ExitCode {
+    let path = match args.first() {
+        Some(p) => PathBuf::from(p),
+        None => {
+            eprintln!("missing trace file\n{usage}", usage = usage());
+            return ExitCode::from(2);
+        }
+    };
+    match report::summarize_file(&path, 5) {
+        Ok(rep) => {
+            print!("{}", report::render(&rep, &path.display().to_string()));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("cannot read trace {}: {e}", path.display());
             ExitCode::from(2)
         }
     }
@@ -115,15 +137,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
         );
     }
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
         summary.steps_denied,
         summary.steps_failed,
+        summary.steps_timeout,
         summary.total_latency_ms
     );
-    if summary.steps_failed > 0 {
+    if summary.steps_failed > 0 || summary.steps_timeout > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

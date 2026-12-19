@@ -71,7 +71,7 @@ fn command_timeout_kills_child() {
     let p = plan(r#"{"steps":[{"tool":"run_command","args":{"command":"sleep 5"}}]}"#);
     let started = std::time::Instant::now();
     let summary = runtime.run(&p, None);
-    assert_eq!(summary.outcomes[0].status, StepStatus::Failed);
+    assert_eq!(summary.outcomes[0].status, StepStatus::Timeout);
     assert!(
         summary.outcomes[0].detail.as_ref().unwrap().contains("timed out"),
         "detail should name the timeout"
