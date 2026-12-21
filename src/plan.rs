@@ -17,6 +17,13 @@ pub struct ToolCall {
     /// but run to completion; they are bounded by their own caps.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Optional parallel-group name. Consecutive steps that carry the
+    /// same group name form one parallel batch and run concurrently;
+    /// a step without a group, or a change of group name, is a
+    /// sequential barrier. The same name appearing again later starts
+    /// a new batch. An empty or blank group name is a plan error.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or
@@ -35,6 +42,7 @@ pub enum PlanError {
     Empty,
     MissingTool(usize),
     InvalidTimeout(usize),
+    InvalidGroup(usize),
 }
 
 impl fmt::Display for PlanError {
@@ -46,6 +54,9 @@ impl fmt::Display for PlanError {
             PlanError::MissingTool(i) => write!(f, "step {i} has an empty tool name"),
             PlanError::InvalidTimeout(i) => {
                 write!(f, "step {i} has timeout_ms of 0; omit it or use a positive value")
+            }
+            PlanError::InvalidGroup(i) => {
+                write!(f, "step {i} has an empty group name; omit it or use a non-empty name")
             }
         }
     }
@@ -76,7 +87,36 @@ impl Plan {
             if step.timeout_ms == Some(0) {
                 return Err(PlanError::InvalidTimeout(i));
             }
+            if let Some(group) = &step.group {
+                if group.trim().is_empty() {
+                    return Err(PlanError::InvalidGroup(i));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Partition step indices into execution batches. Consecutive
+    /// steps carrying the same group name form one parallel batch;
+    /// every other step is a batch of one (a sequential barrier).
+    /// A group name that appears again after a barrier starts a new
+    /// batch. Batches run in order; steps inside a batch run
+    /// concurrently.
+    pub fn execution_batches(&self) -> Vec<Vec<usize>> {
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            match (&step.group, batches.last_mut()) {
+                (Some(group), Some(last))
+                    if last
+                        .last()
+                        .map(|&prev| self.steps[prev].group.as_deref() == Some(group.as_str()))
+                        .unwrap_or(false) =>
+                {
+                    last.push(i);
+                }
+                _ => batches.push(vec![i]),
+            }
+        }
+        batches
     }
 }

@@ -3,11 +3,12 @@ use anvil::policy::Policy;
 use anvil::report;
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>]\n  anvil report <trace.jsonl>\n  anvil tools\n"
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil report <trace.jsonl>\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n"
 }
 
 fn main() -> ExitCode {
@@ -59,6 +60,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut workspace: Option<PathBuf> = None;
     let mut policy_path: Option<PathBuf> = None;
     let mut trace_path: Option<PathBuf> = None;
+    let mut stream = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -74,6 +76,9 @@ fn run_cmd(args: &[String]) -> ExitCode {
             "--trace" => {
                 i += 1;
                 trace_path = args.get(i).map(PathBuf::from);
+            }
+            "--stream" => {
+                stream = true;
             }
             other if plan_path.is_none() && !other.starts_with("--") => {
                 plan_path = Some(PathBuf::from(other));
@@ -121,7 +126,17 @@ fn run_cmd(args: &[String]) -> ExitCode {
         }
     };
 
-    let summary = runtime.run(&plan, trace_path.as_deref());
+    let summary = if stream {
+        let stdout = std::io::stdout();
+        let mut sink = |record: &anvil::trace::TraceRecord| {
+            let mut lock = stdout.lock();
+            let _ = writeln!(lock, "{}", record.to_json_line());
+            let _ = lock.flush();
+        };
+        runtime.run_with_sink(&plan, trace_path.as_deref(), Some(&mut sink))
+    } else {
+        runtime.run(&plan, trace_path.as_deref())
+    };
     for outcome in &summary.outcomes {
         println!(
             "step {} {:<14} {:<12} {:>8.2} ms{}",

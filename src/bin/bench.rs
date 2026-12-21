@@ -7,6 +7,11 @@
 //! 2. search_text over a generated file tree, against a `grep -r`
 //!    baseline on the same tree (same needle, same files), when grep
 //!    is available.
+//! 3. Parallel groups: the same steps run sequentially (no group)
+//!    against one parallel group, median of 3 wall-clock runs each.
+//!    A wait-bound workload (eight `sleep 0.2` commands) and a
+//!    read-heavy one (eight `search_text` calls over the generated
+//!    tree).
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -130,6 +135,90 @@ fn bench_search() {
     }
 }
 
+fn median_ms(mut values: Vec<f64>) -> f64 {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    values[values.len() / 2]
+}
+
+/// Wall-clock time of one full plan run, median of `runs` runs.
+fn bench_plan_wall(runtime: &Runtime, plan: &Plan, runs: usize, expect_ok: usize) -> f64 {
+    let mut walls = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        let started = Instant::now();
+        let summary = runtime.run(plan, None);
+        walls.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(summary.steps_ok, expect_ok, "parallel bench step failed");
+    }
+    median_ms(walls)
+}
+
+fn bench_parallel() {
+    let runs = 3;
+
+    // Wait-bound: eight `sleep 0.2` commands. Sequential wall time is
+    // roughly 8 x 200 ms; one parallel group should land near a
+    // single sleep plus spawn overhead.
+    let ws = std::env::temp_dir().join("anvil-bench-parallel-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+    let steps = 8;
+    let seq_json = format!(
+        "{{\"name\":\"bench-sleep-seq\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"}}"#; steps].join(",")
+    );
+    let par_json = format!(
+        "{{\"name\":\"bench-sleep-par\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"},"group":"sleeps"}"#; steps]
+            .join(",")
+    );
+    let seq = bench_plan_wall(&runtime, &Plan::from_str(&seq_json).unwrap(), runs, steps);
+    let par = bench_plan_wall(&runtime, &Plan::from_str(&par_json).unwrap(), runs, steps);
+    println!("\nparallel groups, wall clock, median of {runs} runs, full runtime path");
+    println!("8 x sleep 0.2 sequential   {seq:>8.2} ms");
+    println!(
+        "8 x sleep 0.2 one group    {par:>8.2} ms   speedup {:.2}x",
+        seq / par
+    );
+
+    // Read-heavy: eight search_text calls over the generated tree.
+    // Each call is CPU-bound, so the speedup is bounded by cores and
+    // contention; the sequential run is the baseline.
+    let search_ws = std::env::temp_dir().join("anvil-bench-search-ws");
+    let total_files = build_search_tree(&search_ws, 10, 20, 50);
+    let search_runtime =
+        Runtime::new(builtin_tools(), &search_ws, Policy::permissive()).unwrap();
+    let seq_json = format!(
+        "{{\"name\":\"bench-search-seq\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"search_text","args":{"query":"anvil-needle","max_results":1000}}"#; steps]
+            .join(",")
+    );
+    let par_json = format!(
+        "{{\"name\":\"bench-search-par\",\"steps\":[{}]}}",
+        vec![
+            r#"{"tool":"search_text","args":{"query":"anvil-needle","max_results":1000},"group":"searches"}"#;
+            steps
+        ]
+        .join(",")
+    );
+    let seq = bench_plan_wall(
+        &search_runtime,
+        &Plan::from_str(&seq_json).unwrap(),
+        runs,
+        steps,
+    );
+    let par = bench_plan_wall(
+        &search_runtime,
+        &Plan::from_str(&par_json).unwrap(),
+        runs,
+        steps,
+    );
+    println!("8 x search_text over {total_files} files sequential   {seq:>8.2} ms");
+    println!(
+        "8 x search_text over {total_files} files one group    {par:>8.2} ms   speedup {:.2}x",
+        seq / par
+    );
+}
+
 fn main() {
     let n = 1000;
     println!("anvil tool-call overhead, {n} calls each, full runtime path");
@@ -141,4 +230,5 @@ fn main() {
         println!("{tool:<12} mean {mean:>8.2} us   p50 {p50:>8.2} us   p95 {p95:>8.2} us");
     }
     bench_search();
+    bench_parallel();
 }

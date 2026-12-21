@@ -19,6 +19,14 @@ pub struct TraceRecord {
     pub detail: Option<String>,
 }
 
+impl TraceRecord {
+    /// The record as one JSON line, the same text the trace file
+    /// stores and `--stream` prints.
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+}
+
 /// FNV-1a hash of the canonical JSON of the args. Stable across runs, so a
 /// scorer can group identical calls without storing raw arguments.
 pub fn args_hash(args: &Value) -> String {
@@ -45,8 +53,7 @@ impl TraceWriter {
     }
 
     pub fn write(&mut self, record: &TraceRecord) -> std::io::Result<()> {
-        let line = serde_json::to_string(record).unwrap_or_default();
-        writeln!(self.file, "{line}")?;
+        writeln!(self.file, "{}", record.to_json_line())?;
         self.file.flush()
     }
 }

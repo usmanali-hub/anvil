@@ -6,6 +6,7 @@ use crate::trace::{args_hash, TraceRecord, TraceWriter};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -73,6 +74,27 @@ impl Runtime {
     /// Execute a plan. Denied, failed, and timed-out steps are recorded
     /// and the run continues; one bad step never aborts the plan.
     pub fn run(&self, plan: &Plan, trace_path: Option<&Path>) -> RunSummary {
+        self.run_with_sink(plan, trace_path, None)
+    }
+
+    /// Execute a plan, calling `sink` with each step's trace record as
+    /// the step completes (completion order). The trace file and the
+    /// returned outcomes stay ordered by step index regardless of
+    /// completion order; the sink is the live view, the file is the
+    /// ordered record.
+    ///
+    /// Consecutive steps sharing a `group` name run concurrently on
+    /// std threads, one thread per step. Every other step is a
+    /// sequential barrier: it starts only after all earlier batches
+    /// have finished, so it observes their effects. The policy gate
+    /// applies to every step before its tool runs, inside a batch
+    /// exactly as outside one.
+    pub fn run_with_sink(
+        &self,
+        plan: &Plan,
+        trace_path: Option<&Path>,
+        mut sink: Option<&mut dyn FnMut(&TraceRecord)>,
+    ) -> RunSummary {
         let run_id = format!(
             "run-{}",
             std::time::SystemTime::now()
@@ -82,30 +104,34 @@ impl Runtime {
         );
         let mut writer = trace_path.and_then(|p| TraceWriter::create(p).ok());
         let started = Instant::now();
-        let mut outcomes = Vec::new();
+        let mut slots: Vec<Option<StepOutcome>> =
+            (0..plan.steps.len()).map(|_| None).collect();
 
-        for (i, call) in plan.steps.iter().enumerate() {
-            let outcome = self.run_step(i, call);
-            if let Some(w) = writer.as_mut() {
-                let record = TraceRecord {
-                    run_id: run_id.clone(),
-                    step: i,
-                    tool: call.tool.clone(),
-                    permission: self
-                        .registry
-                        .get(&call.tool)
-                        .map(|t| t.spec().permission.as_str().to_string())
-                        .unwrap_or_else(|| "unknown".to_string()),
-                    args_hash: args_hash(&call.args),
-                    status: outcome.status.as_str().to_string(),
-                    latency_ms: outcome.latency_ms,
-                    detail: outcome.detail.clone(),
-                };
-                let _ = w.write(&record);
+        for batch in plan.execution_batches() {
+            if batch.len() == 1 {
+                let i = batch[0];
+                let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                if let Some(s) = sink.as_deref_mut() {
+                    s(&self.make_record(&run_id, &plan.steps[i], &outcome));
+                }
+                slots[i] = Some(outcome);
+            } else {
+                self.run_batch(&run_id, plan, &batch, &mut slots, &mut sink);
             }
-            outcomes.push(outcome);
+            // The trace file is written batch by batch, in step-index
+            // order, once the batch has finished.
+            if let Some(w) = writer.as_mut() {
+                for &i in &batch {
+                    let outcome = slots[i].as_ref().expect("batch step recorded");
+                    let _ = w.write(&self.make_record(&run_id, &plan.steps[i], outcome));
+                }
+            }
         }
 
+        let outcomes: Vec<StepOutcome> = slots
+            .into_iter()
+            .map(|o| o.expect("every step recorded"))
+            .collect();
         let steps_ok = outcomes.iter().filter(|o| o.status == StepStatus::Ok).count();
         let steps_denied = outcomes
             .iter()
@@ -126,6 +152,88 @@ impl Runtime {
             steps_timeout,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
+        }
+    }
+
+    /// Run one parallel batch: one scoped thread per step, outcomes
+    /// collected over a channel in completion order. The sink fires
+    /// in that completion order; `slots` keeps index order for the
+    /// trace file and the summary.
+    fn run_batch(
+        &self,
+        run_id: &str,
+        plan: &Plan,
+        batch: &[usize],
+        slots: &mut [Option<StepOutcome>],
+        sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+    ) {
+        let (tx, rx) = mpsc::channel::<(usize, StepOutcome)>();
+        std::thread::scope(|scope| {
+            for &i in batch {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                    let _ = tx.send((i, outcome));
+                });
+            }
+            drop(tx);
+            for (i, outcome) in rx {
+                if let Some(s) = sink.as_deref_mut() {
+                    s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                }
+                slots[i] = Some(outcome);
+            }
+        });
+        // A step whose thread died without reporting (the guard makes
+        // this unreachable in practice) is recorded as failed rather
+        // than silently dropped.
+        for &i in batch {
+            if slots[i].is_none() {
+                slots[i] = Some(StepOutcome {
+                    step: i,
+                    tool: plan.steps[i].tool.clone(),
+                    status: StepStatus::Failed,
+                    latency_ms: 0.0,
+                    result: None,
+                    detail: Some("step thread ended without a result".to_string()),
+                });
+            }
+        }
+    }
+
+    fn make_record(&self, run_id: &str, call: &ToolCall, outcome: &StepOutcome) -> TraceRecord {
+        TraceRecord {
+            run_id: run_id.to_string(),
+            step: outcome.step,
+            tool: call.tool.clone(),
+            permission: self
+                .registry
+                .get(&call.tool)
+                .map(|t| t.spec().permission.as_str().to_string())
+                .unwrap_or_else(|| "unknown".to_string()),
+            args_hash: args_hash(&call.args),
+            status: outcome.status.as_str().to_string(),
+            latency_ms: outcome.latency_ms,
+            detail: outcome.detail.clone(),
+        }
+    }
+
+    /// Run one step, converting a tool panic into a failed outcome so
+    /// a panicking tool cannot abort its batch-mates or the plan.
+    fn run_step_guarded(&self, step: usize, call: &ToolCall) -> StepOutcome {
+        let started = Instant::now();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_step(step, call)
+        })) {
+            Ok(outcome) => outcome,
+            Err(_) => StepOutcome {
+                step,
+                tool: call.tool.clone(),
+                status: StepStatus::Failed,
+                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+                result: None,
+                detail: Some(format!("tool '{}' panicked", call.tool)),
+            },
         }
     }
 

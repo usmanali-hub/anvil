@@ -3,7 +3,9 @@
 //! The runtime executes a plan (a list of tool calls) against a registry of
 //! tools. Every tool carries a permission level. Write and Exec calls pass a
 //! policy gate before they run. File tools are confined to a workspace
-//! directory. Every step is traced to JSONL.
+//! directory. Consecutive steps sharing a `group` name run in parallel;
+//! every other step is a sequential barrier. Every step is traced to
+//! JSONL, in step order, with an optional live stream in completion order.
 
 pub mod plan;
 pub mod policy;
