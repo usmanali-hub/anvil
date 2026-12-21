@@ -1,1 +1,1 @@
-{"allow_exec":["run_command"],"allow_write":["write_file"],"command_timeout_ms":5000,"output_cap_bytes":65536}
+{"allow_exec":["run_command"],"allow_write":["write_file"],"command_timeout_ms":5000,"max_workers":4,"output_cap_bytes":65536}

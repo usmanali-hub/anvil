@@ -6,6 +6,7 @@ use crate::trace::{args_hash, TraceRecord, TraceWriter};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -64,6 +65,9 @@ pub struct Runtime {
 
 impl Runtime {
     pub fn new(registry: ToolRegistry, workspace: &Path, policy: Policy) -> std::io::Result<Runtime> {
+        policy
+            .validate()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         Ok(Runtime {
             registry,
             sandbox: Sandbox::new(workspace)?,
@@ -84,9 +88,12 @@ impl Runtime {
     /// ordered record.
     ///
     /// Consecutive steps sharing a `group` name run concurrently on
-    /// std threads, one thread per step. Every other step is a
-    /// sequential barrier: it starts only after all earlier batches
-    /// have finished, so it observes their effects. The policy gate
+    /// a bounded worker pool: at most `policy.max_workers` steps of
+    /// a batch execute at once, the rest queue (workers pull steps
+    /// in step-index order). `max_workers: 1` runs a batch exactly
+    /// like sequential execution. Every other step is a sequential
+    /// barrier: it starts only after all earlier batches have
+    /// finished, so it observes their effects. The policy gate
     /// applies to every step before its tool runs, inside a batch
     /// exactly as outside one.
     pub fn run_with_sink(
@@ -155,10 +162,19 @@ impl Runtime {
         }
     }
 
-    /// Run one parallel batch: one scoped thread per step, outcomes
-    /// collected over a channel in completion order. The sink fires
-    /// in that completion order; `slots` keeps index order for the
-    /// trace file and the summary.
+    /// Run one parallel batch on a bounded worker pool. The batch
+    /// spawns `min(policy.max_workers, batch.len())` scoped worker
+    /// threads; workers pull the next step index from a shared
+    /// counter (so steps start in index order) and report outcomes
+    /// over a channel. The collecting thread fires the sink in
+    /// completion order; `slots` keeps index order for the trace
+    /// file and the summary. A step's `latency_ms` measures its
+    /// execution once a worker picks it up, not its queue wait; the
+    /// run total is wall clock and includes queueing.
+    ///
+    /// `run_step_guarded` converts a tool panic into a failed
+    /// outcome, so a panicking step frees its worker for the next
+    /// queued step instead of taking the pool down.
     fn run_batch(
         &self,
         run_id: &str,
@@ -167,13 +183,23 @@ impl Runtime {
         slots: &mut [Option<StepOutcome>],
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
     ) {
+        let workers = self.policy.max_workers.min(batch.len());
+        let next = AtomicUsize::new(0);
         let (tx, rx) = mpsc::channel::<(usize, StepOutcome)>();
         std::thread::scope(|scope| {
-            for &i in batch {
+            for _ in 0..workers {
                 let tx = tx.clone();
-                scope.spawn(move || {
+                let next = &next;
+                scope.spawn(move || loop {
+                    let k = next.fetch_add(1, Ordering::Relaxed);
+                    if k >= batch.len() {
+                        break;
+                    }
+                    let i = batch[k];
                     let outcome = self.run_step_guarded(i, &plan.steps[i]);
-                    let _ = tx.send((i, outcome));
+                    if tx.send((i, outcome)).is_err() {
+                        break;
+                    }
                 });
             }
             drop(tx);

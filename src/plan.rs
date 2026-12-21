@@ -18,10 +18,11 @@ pub struct ToolCall {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     /// Optional parallel-group name. Consecutive steps that carry the
-    /// same group name form one parallel batch and run concurrently;
-    /// a step without a group, or a change of group name, is a
-    /// sequential barrier. The same name appearing again later starts
-    /// a new batch. An empty or blank group name is a plan error.
+    /// same group name form one parallel batch and run concurrently
+    /// on the policy's bounded worker pool (`max_workers`); a step
+    /// without a group, or a change of group name, is a sequential
+    /// barrier. The same name appearing again later starts a new
+    /// batch. An empty or blank group name is a plan error.
     #[serde(default)]
     pub group: Option<String>,
 }

@@ -11,7 +11,12 @@
 //!    against one parallel group, median of 3 wall-clock runs each.
 //!    A wait-bound workload (eight `sleep 0.2` commands) and a
 //!    read-heavy one (eight `search_text` calls over the generated
-//!    tree).
+//!    tree). The pool is set to the batch width here, so this
+//!    measures unbounded groups, as before the pool existed.
+//! 4. Bounded worker pool: sixteen `sleep 0.2` steps run
+//!    sequentially, in one group under `max_workers: 4`, and in one
+//!    group with the pool at batch width (effectively unbounded),
+//!    median of 3 wall-clock runs each.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -152,16 +157,25 @@ fn bench_plan_wall(runtime: &Runtime, plan: &Plan, runs: usize, expect_ok: usize
     median_ms(walls)
 }
 
+/// A permissive policy with an explicit pool width.
+fn pooled_policy(max_workers: usize) -> Policy {
+    let mut policy = Policy::permissive();
+    policy.max_workers = max_workers;
+    policy
+}
+
 fn bench_parallel() {
     let runs = 3;
 
     // Wait-bound: eight `sleep 0.2` commands. Sequential wall time is
     // roughly 8 x 200 ms; one parallel group should land near a
-    // single sleep plus spawn overhead.
+    // single sleep plus spawn overhead. The pool is set to the batch
+    // width so this keeps measuring unbounded groups; the bounded
+    // pool has its own bench below.
     let ws = std::env::temp_dir().join("anvil-bench-parallel-ws");
     std::fs::create_dir_all(&ws).unwrap();
-    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
     let steps = 8;
+    let runtime = Runtime::new(builtin_tools(), &ws, pooled_policy(steps)).unwrap();
     let seq_json = format!(
         "{{\"name\":\"bench-sleep-seq\",\"steps\":[{}]}}",
         vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"}}"#; steps].join(",")
@@ -186,7 +200,7 @@ fn bench_parallel() {
     let search_ws = std::env::temp_dir().join("anvil-bench-search-ws");
     let total_files = build_search_tree(&search_ws, 10, 20, 50);
     let search_runtime =
-        Runtime::new(builtin_tools(), &search_ws, Policy::permissive()).unwrap();
+        Runtime::new(builtin_tools(), &search_ws, pooled_policy(steps)).unwrap();
     let seq_json = format!(
         "{{\"name\":\"bench-search-seq\",\"steps\":[{}]}}",
         vec![r#"{"tool":"search_text","args":{"query":"anvil-needle","max_results":1000}}"#; steps]
@@ -219,6 +233,49 @@ fn bench_parallel() {
     );
 }
 
+fn bench_pool() {
+    let runs = 3;
+    let steps = 16;
+
+    // Sixteen `sleep 0.2` steps three ways: sequential (no group),
+    // one group on a pool of 4 (four waves of sleeps), and one group
+    // with the pool at batch width (all sixteen at once, the old
+    // unbounded behaviour). Sequential is the baseline; expected
+    // walls are roughly 3200 ms, 800 ms, and 200 ms plus spawn
+    // overhead.
+    let ws = std::env::temp_dir().join("anvil-bench-pool-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let seq_json = format!(
+        "{{\"name\":\"bench-pool-seq\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"}}"#; steps].join(",")
+    );
+    let par_json = format!(
+        "{{\"name\":\"bench-pool-par\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"},"group":"sleeps"}"#; steps]
+            .join(",")
+    );
+    let seq_plan = Plan::from_str(&seq_json).unwrap();
+    let par_plan = Plan::from_str(&par_json).unwrap();
+
+    let seq_runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+    let pool4_runtime = Runtime::new(builtin_tools(), &ws, pooled_policy(4)).unwrap();
+    let unbounded_runtime = Runtime::new(builtin_tools(), &ws, pooled_policy(steps)).unwrap();
+
+    let seq = bench_plan_wall(&seq_runtime, &seq_plan, runs, steps);
+    let pool4 = bench_plan_wall(&pool4_runtime, &par_plan, runs, steps);
+    let unbounded = bench_plan_wall(&unbounded_runtime, &par_plan, runs, steps);
+    println!("\nbounded worker pool, 16 x sleep 0.2, wall clock, median of {runs} runs, full runtime path");
+    println!("16 x sleep 0.2 sequential        {seq:>8.2} ms");
+    println!(
+        "16 x sleep 0.2 pool=4            {pool4:>8.2} ms   speedup {:.2}x",
+        seq / pool4
+    );
+    println!(
+        "16 x sleep 0.2 unbounded (pool=16) {unbounded:>8.2} ms   speedup {:.2}x",
+        seq / unbounded
+    );
+}
+
 fn main() {
     let n = 1000;
     println!("anvil tool-call overhead, {n} calls each, full runtime path");
@@ -231,4 +288,5 @@ fn main() {
     }
     bench_search();
     bench_parallel();
+    bench_pool();
 }

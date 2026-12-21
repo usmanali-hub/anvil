@@ -2,7 +2,7 @@
 
 Anvil: a fast, safe agent runtime in Rust.
 
-Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel; every other step is a sequential barrier. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
+Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
 
 ## Why Rust for an agent runtime
 
@@ -22,10 +22,10 @@ plan.json ──► Runtime ──► Policy gate ──► Tool ──► Sandb
 ```
 
 - `src/plan.rs` — plan parsing and validation with clear errors, including per-step `timeout_ms` and parallel `group` names, plus the batch partitioning the runtime executes.
-- `src/policy.rs` — permission levels (ReadOnly, Write, Exec) and the approval policy. ReadOnly always runs. Write and Exec run only when the tool is allow-listed.
+- `src/policy.rs` — permission levels (ReadOnly, Write, Exec) and the approval policy. ReadOnly always runs. Write and Exec run only when the tool is allow-listed. The policy also carries the resource limits: command timeout, output cap, and `max_workers`, the width of the parallel worker pool.
 - `src/sandbox.rs` — workspace confinement. `..` components, absolute escapes, and symlink escapes are rejected.
 - `src/tools.rs` — the tool trait, argument specs, the registry, and the built-in tools: `read_file`, `write_file`, `list_dir`, `search_text`, `run_command` (timeout with kill, capped output).
-- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on std threads (one thread per step, outcomes collected over a channel); denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
+- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
 - `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency. The shape mirrors what an agentbench-style scorer consumes.
 - `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials with reasons.
 
@@ -60,7 +60,7 @@ For `run_command` the child is killed on expiry and the step is recorded with st
 
 ### Parallel groups and streaming trace
 
-A step may carry a `group` name. Consecutive steps with the same group name form one parallel batch and run concurrently, one std thread per step. A step without a group, or a change of group name, is a sequential barrier: it starts only after every earlier batch has finished, so it observes their effects (a read after a write batch sees the written files). The same name appearing again after a barrier starts a new batch. An empty or blank group name is a plan error; a group is allowed on any tool.
+A step may carry a `group` name. Consecutive steps with the same group name form one parallel batch and run concurrently on a bounded worker pool (see below). A step without a group, or a change of group name, is a sequential barrier: it starts only after every earlier batch has finished, so it observes their effects (a read after a write batch sees the written files). The same name appearing again after a barrier starts a new batch. An empty or blank group name is a plan error; a group is allowed on any tool.
 
 ```json
 {"name": "parallel-demo", "steps": [
@@ -80,6 +80,23 @@ Semantics, stated exactly:
 - **Streaming.** `anvil run ... --stream` prints each step's trace JSON line to stdout as the step completes, in completion order, in addition to the trace file. The ordered human summary still follows. Without `--stream`, output is unchanged. Streamed lines are the live view; the trace file is the ordered record, so the two orders differ whenever a batch finishes out of index order.
 
 `examples/parallel-plan.json` is a runnable demo of two batches separated by a barrier read.
+
+### Bounded worker pool
+
+A batch does not spawn a thread per step. It runs on a pool of at most `max_workers` worker threads; steps beyond the pool width queue and start, in step-index order, as workers free up. The setting lives in the policy file, next to the other resource limits:
+
+```json
+{"allow_exec": ["run_command"], "allow_write": ["write_file"], "command_timeout_ms": 5000, "output_cap_bytes": 65536, "max_workers": 4}
+```
+
+- **Default 4.** Omit `max_workers` and the pool is 4 wide.
+- **`max_workers: 1` is sequential.** One worker pulls steps in index order, so a batch completes in index order with sequential wall-clock timing, exactly like ungrouped steps.
+- **At or above the batch width, the pool is unbounded in effect:** every step starts at once, as batches did before the pool existed.
+- **`max_workers: 0` is rejected** with an error naming the setting, both when the policy file loads and when the runtime starts. A plan cannot set the pool width; concurrency is an operator limit, and a plan must not widen its own pool.
+- **Guarantees unchanged.** Outcomes and the trace file stay ordered by step index, the `--stream` sink still receives records in completion order, and a denied, failed, timed-out, or panicking step frees its worker for the next queued step instead of aborting the batch. Sequential barriers are untouched.
+- **Latency accounting.** A step's `latency_ms` measures its execution once a worker picks it up, not its time in the queue. The run total is wall clock and includes queueing, so a queued step's wait shows up in the total, not in its own latency.
+
+What the pool does not bound, stated plainly: it caps worker threads (and with them, concurrently running `run_command` children), not memory. Queued steps' arguments already sit in memory as part of the plan, and each running step can still hold up to its output cap. A hung step occupies its worker until it ends: a `run_command` step is cut off by its timeout, but the file tools run to completion, so a stuck file tool holds its worker indefinitely and the steps queued behind it wait. Workers are spawned per batch, not kept alive across batches, so a plan with many small batches pays a small thread-spawn cost per batch (at most `max_workers` threads). Dispatch is plain index order; there are no priorities.
 
 ## Quickstart
 
@@ -189,7 +206,18 @@ parallel groups, wall clock, median of 3 runs, full runtime path
 8 x search_text over 200 files one group       22.97 ms   speedup 2.30x
 ```
 
-Read the two rows differently. The sleep row is wait-bound: eight 200 ms waits overlap almost completely, and the per-run speedup stayed between 7.63x and 8.13x across all five bench runs. The search row is CPU-bound: eight concurrent scans contend for the same cores, and the per-run speedup ranged from 1.01x to 3.56x on this shared VM depending on neighbour load. Parallel groups pay off most when steps wait (commands, IO); for CPU-bound tools the gain is whatever the machine's spare cores allow, and the runtime adds no other overhead worth measuring at these scales.
+Read the two rows differently. The sleep row is wait-bound: eight 200 ms waits overlap almost completely, and the per-run speedup stayed between 7.63x and 8.13x across all five bench runs. The search row is CPU-bound: eight concurrent scans contend for the same cores, and the per-run speedup ranged from 1.01x to 3.56x on this shared VM depending on neighbour load. Parallel groups pay off most when steps wait (commands, IO); for CPU-bound tools the gain is whatever the machine's spare cores allow, and the runtime adds no other overhead worth measuring at these scales. (This bench sets the pool to the batch width, so it measures unbounded groups; the bounded pool has its own rows below.)
+
+The bounded pool on a wider batch: sixteen `sleep 0.2` steps run sequentially, in one group under `max_workers: 4`, and in one group with the pool at batch width (16, effectively unbounded). Each figure is the median of three bench runs, each run itself the median of three plan executions; ranges across the three bench runs in the text below:
+
+```
+bounded worker pool, 16 x sleep 0.2, wall clock, median of 3 runs, full runtime path
+16 x sleep 0.2 sequential          3303.38 ms
+16 x sleep 0.2 pool=4               824.06 ms   speedup 4.01x
+16 x sleep 0.2 unbounded (pool=16)  215.69 ms   speedup 15.32x
+```
+
+The sleep rows are stable: sequential ranged 3286.81–3311.33 ms, pool=4 ranged 820.87–831.37 ms (speedup 3.98x–4.01x), unbounded ranged 214.59–217.31 ms (speedup 15.20x–15.35x). Pool=4 lands where the arithmetic says it should: sixteen 200 ms sleeps on four workers are four waves, about 800 ms plus spawn overhead, for almost exactly 4x against the sequential baseline. That is the trade the pool makes explicit: unbounded finishes this batch about 3.8x faster than pool=4, at the cost of sixteen concurrent threads and sixteen concurrent child processes. The pool caps that concurrency at a number the operator chose; for wait-bound steps the wall-clock cost is the batch width divided by the pool width, in waves.
 
 Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the runtime overhead sits in microseconds, far below model latency.
 
@@ -199,11 +227,11 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 2. **Workspace confinement.** File tools resolve every path inside the workspace. Parent components, absolute escapes, and symlink escapes are rejected before any IO. `search_text` applies the same rule during its walk.
 3. **Command limits.** `run_command` runs with a hard timeout (the child is killed) and capped stdout/stderr. The policy sets the ceiling; a step's `timeout_ms` can only tighten it.
 4. **Trace everything.** Every step lands in the JSONL trace with its status and latency, including denials and timeouts. `anvil report` makes that audit readable.
-5. **Parallelism changes timing, not authority.** A group only overlaps execution. Every step in a batch passes the same policy gate, sandbox, timeout, and trace as a sequential step, and the trace stays in step order so the audit reads the same either way.
+5. **Parallelism changes timing, not authority.** A group only overlaps execution. Every step in a batch passes the same policy gate, sandbox, timeout, and trace as a sequential step, and the trace stays in step order so the audit reads the same either way. The worker pool is an operator-set concurrency cap (`max_workers` in the policy): a plan can request a group, but it cannot widen the pool it runs on.
 
 ## Tests
 
-`cargo test` — 31 tests, all passing:
+`cargo test` — 38 tests, all passing:
 
 - permission denial (a denied write creates no file)
 - allowed write then read round-trip
@@ -222,6 +250,7 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - parallel groups: batch partitioning (consecutive same-group steps; a reused name after a barrier starts a new batch), empty group rejected as a plan error
 - parallel execution: a batch completes every step, outcomes and trace stay in step-index order while the stream follows completion order, a failing or timed-out step does not stop its batch-mates, a denied step in a batch is recorded and creates no file, a barrier step observes the earlier batch's writes, and four parallel sleeps finish in well under half the sequential time
 - streaming: the sink receives every step exactly once, the CLI `--stream` flag emits one trace JSON line per step with the trace file still ordered, and without the flag no trace JSON is printed
+- bounded worker pool: an in-process probe tool records peak concurrency inside a 12-step batch and proves it never exceeds the cap of 3 (and does overlap); a pool of 1 matches sequential execution in stream order, statuses, and wall-clock timing; outcomes and trace stay index-ordered under a pool narrower than the batch while the stream follows completion order; a panicking and a failing step inside a pooled batch are recorded and the steps queued behind them still run; `max_workers: 0` is rejected at policy load, at runtime start, and by the CLI; the default width is 4
 
 ## Limits, stated honestly
 
@@ -231,7 +260,8 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - `search_text` is a literal scan, not an index. On very large trees it re-reads files on every call and stops at 5000 files; grep remains slightly faster on the benchmark tree.
 - No `http_get` tool yet; it needs a TLS dependency decision and is planned.
 - Trace args are hashed, not stored, by design. Debugging a run means re-running with the plan in hand.
-- Parallel batches have no dependency graph beyond consecutive groups, and no write coordination: two `write_file` steps in one batch writing the same path race, and the last writer wins with no error. Keep same-path writes in different batches, separated by a barrier. CPU-bound tools in a batch contend for cores, so their speedup is bounded by the machine, as the benchmark row shows. A batch spawns one thread per step with no width cap; very wide batches pay thread-spawn cost per step.
+- Parallel batches have no dependency graph beyond consecutive groups, and no write coordination: two `write_file` steps in one batch writing the same path race, and the last writer wins with no error. Keep same-path writes in different batches, separated by a barrier. CPU-bound tools in a batch contend for cores, so their speedup is bounded by the machine, as the benchmark row shows.
+- The worker pool bounds threads, not memory or time. Queued steps' arguments are already in memory with the plan; each running step can hold up to its output cap. A hung step keeps its worker until it ends — `run_command` steps are cut off by their timeout, but file tools run to completion, so a stuck file tool can hold a worker indefinitely and stall the steps queued behind it. Workers are spawned per batch rather than kept alive, and dispatch is plain step-index order with no priorities.
 
 ## Roadmap
 
@@ -239,7 +269,7 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - MCP client: call external MCP servers as tools, permission-mapped
 - `http_get` with allow-listed hosts
 - OS-level command sandboxing (namespaces on Linux)
-- A bounded worker pool and dependency-aware scheduling beyond consecutive groups
+- Dependency-aware scheduling beyond consecutive groups
 - Companion Rust projects (tokenizers, data tools, small services) live in the **rustagent** repository; anvil stays the flagship runtime.
 
 ## License
