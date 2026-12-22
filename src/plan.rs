@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
@@ -23,8 +24,35 @@ pub struct ToolCall {
     /// without a group, or a change of group name, is a sequential
     /// barrier. The same name appearing again later starts a new
     /// batch. An empty or blank group name is a plan error.
+    ///
+    /// Groups and `depends_on` are two scheduling modes and cannot be
+    /// mixed in one plan: if any step declares `depends_on`, no step
+    /// may carry a group. Mixing is rejected at load time rather
+    /// than silently ignoring one of the two.
     #[serde(default)]
     pub group: Option<String>,
+    /// Optional step id, the name other steps use in `depends_on`.
+    /// Ids must be non-empty and unique within the plan. A step that
+    /// nothing depends on does not need an id, but giving every step
+    /// one makes the trace self-describing.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// Optional list of step ids that must complete with status `ok`
+    /// before this step runs. If any dependency ends denied, failed,
+    /// timed out, unknown, or itself skipped, this step is not run;
+    /// it is recorded with status `skipped_dependency` naming the
+    /// dependency that did not complete ok, and the skip propagates
+    /// to its own dependents. Steps whose dependencies are all `ok`
+    /// (including steps with no dependencies, the roots) run as soon
+    /// as a worker is free, up to the policy `max_workers` cap.
+    ///
+    /// Declaring `depends_on` on any step switches the whole plan to
+    /// dependency scheduling: step order in the file no longer
+    /// implies execution order, only the dependency edges do. A plan
+    /// with no `depends_on` anywhere keeps the older group/barrier
+    /// scheduling exactly.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or
@@ -44,6 +72,13 @@ pub enum PlanError {
     MissingTool(usize),
     InvalidTimeout(usize),
     InvalidGroup(usize),
+    InvalidId(usize),
+    DuplicateId(String, usize, usize),
+    InvalidDependency(usize),
+    DuplicateDependency(usize, String),
+    UnknownDependency(usize, String),
+    DependencyCycle(Vec<String>),
+    MixedScheduling(usize),
 }
 
 impl fmt::Display for PlanError {
@@ -59,6 +94,31 @@ impl fmt::Display for PlanError {
             PlanError::InvalidGroup(i) => {
                 write!(f, "step {i} has an empty group name; omit it or use a non-empty name")
             }
+            PlanError::InvalidId(i) => {
+                write!(f, "step {i} has an empty id; omit it or use a non-empty id")
+            }
+            PlanError::DuplicateId(id, first, second) => write!(
+                f,
+                "duplicate step id '{id}' on steps {first} and {second}; ids must be unique"
+            ),
+            PlanError::InvalidDependency(i) => {
+                write!(f, "step {i} has an empty id in depends_on")
+            }
+            PlanError::DuplicateDependency(i, id) => {
+                write!(f, "step {i} lists dependency '{id}' more than once")
+            }
+            PlanError::UnknownDependency(i, id) => write!(
+                f,
+                "step {i} depends on unknown step id '{id}'; no step carries that id"
+            ),
+            PlanError::DependencyCycle(cycle) => {
+                write!(f, "dependency cycle: {}", cycle.join(" -> "))
+            }
+            PlanError::MixedScheduling(i) => write!(
+                f,
+                "step {i} carries a group name, but this plan uses depends_on; \
+                 groups and depends_on cannot be mixed in one plan"
+            ),
         }
     }
 }
@@ -93,8 +153,141 @@ impl Plan {
                     return Err(PlanError::InvalidGroup(i));
                 }
             }
+            if let Some(id) = &step.id {
+                if id.trim().is_empty() {
+                    return Err(PlanError::InvalidId(i));
+                }
+            }
+        }
+        // Ids must be unique: depends_on names a step by id, so a
+        // duplicate would make every edge to that id ambiguous.
+        let mut id_index: HashMap<&str, usize> = HashMap::new();
+        for (i, step) in self.steps.iter().enumerate() {
+            if let Some(id) = &step.id {
+                if let Some(&first) = id_index.get(id.as_str()) {
+                    return Err(PlanError::DuplicateId(id.clone(), first, i));
+                }
+                id_index.insert(id.as_str(), i);
+            }
+        }
+        // Dependency edges: each entry must name a real step exactly
+        // once. An unknown id is rejected here, before anything runs,
+        // rather than surfacing as a step that waits forever.
+        for (i, step) in self.steps.iter().enumerate() {
+            let mut seen: Vec<&str> = Vec::new();
+            for dep in &step.depends_on {
+                if dep.trim().is_empty() {
+                    return Err(PlanError::InvalidDependency(i));
+                }
+                if seen.contains(&dep.as_str()) {
+                    return Err(PlanError::DuplicateDependency(i, dep.clone()));
+                }
+                seen.push(dep.as_str());
+                if !id_index.contains_key(dep.as_str()) {
+                    return Err(PlanError::UnknownDependency(i, dep.clone()));
+                }
+            }
+        }
+        // One scheduling mode per plan. If any step declares
+        // dependencies, the DAG decides order and a group name would
+        // mean nothing; reject it instead of ignoring it.
+        if self.has_dependencies() {
+            for (i, step) in self.steps.iter().enumerate() {
+                if step.group.is_some() {
+                    return Err(PlanError::MixedScheduling(i));
+                }
+            }
+            self.check_acyclic(&id_index)?;
         }
         Ok(())
+    }
+
+    /// Depth-first cycle check over the dependency edges. On a cycle
+    /// the error names the steps in the loop, in dependency order,
+    /// with the first id repeated at the end (`a -> b -> a` reads
+    /// "a depends on b, b depends on a"). A step that depends on
+    /// itself is a cycle of one.
+    fn check_acyclic(&self, id_index: &HashMap<&str, usize>) -> Result<(), PlanError> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            Unvisited,
+            InStack,
+            Done,
+        }
+        fn visit(
+            plan: &Plan,
+            id_index: &HashMap<&str, usize>,
+            marks: &mut [Mark],
+            stack: &mut Vec<usize>,
+            node: usize,
+        ) -> Result<(), PlanError> {
+            marks[node] = Mark::InStack;
+            stack.push(node);
+            for dep in &plan.steps[node].depends_on {
+                let dep_idx = id_index[dep.as_str()];
+                match marks[dep_idx] {
+                    Mark::InStack => {
+                        // The cycle is the stack slice from the
+                        // dependency back to the current step, closed
+                        // by naming the dependency again.
+                        let start = stack.iter().position(|&n| n == dep_idx).unwrap_or(0);
+                        let mut cycle: Vec<String> = stack[start..]
+                            .iter()
+                            .map(|&n| {
+                                plan.steps[n]
+                                    .id
+                                    .clone()
+                                    .unwrap_or_else(|| format!("step {n}"))
+                            })
+                            .collect();
+                        cycle.push(dep.clone());
+                        return Err(PlanError::DependencyCycle(cycle));
+                    }
+                    Mark::Unvisited => visit(plan, id_index, marks, stack, dep_idx)?,
+                    Mark::Done => {}
+                }
+            }
+            stack.pop();
+            marks[node] = Mark::Done;
+            Ok(())
+        }
+        let mut marks = vec![Mark::Unvisited; self.steps.len()];
+        let mut stack: Vec<usize> = Vec::new();
+        for i in 0..self.steps.len() {
+            if marks[i] == Mark::Unvisited {
+                visit(self, id_index, &mut marks, &mut stack, i)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// True when any step declares `depends_on`. Such a plan runs
+    /// under dependency scheduling; a plan without dependencies
+    /// keeps the group/barrier scheduling exactly as before.
+    pub fn has_dependencies(&self) -> bool {
+        self.steps.iter().any(|s| !s.depends_on.is_empty())
+    }
+
+    /// Dependency edges resolved to step indices: entry `i` lists the
+    /// indices of the steps step `i` depends on, in declared order.
+    /// Validation has already proven every id exists, so resolution
+    /// cannot fail for a loaded plan.
+    pub fn dependency_indices(&self) -> Vec<Vec<usize>> {
+        let id_index: HashMap<&str, usize> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.id.as_deref().map(|id| (id, i)))
+            .collect();
+        self.steps
+            .iter()
+            .map(|s| {
+                s.depends_on
+                    .iter()
+                    .filter_map(|dep| id_index.get(dep.as_str()).copied())
+                    .collect()
+            })
+            .collect()
     }
 
     /// Partition step indices into execution batches. Consecutive
@@ -103,6 +296,10 @@ impl Plan {
     /// A group name that appears again after a barrier starts a new
     /// batch. Batches run in order; steps inside a batch run
     /// concurrently.
+    ///
+    /// This is the scheduling for plans without `depends_on`. A plan
+    /// with dependencies is scheduled by its dependency graph
+    /// instead, and validation rejects group names in such a plan.
     pub fn execution_batches(&self) -> Vec<Vec<usize>> {
         let mut batches: Vec<Vec<usize>> = Vec::new();
         for (i, step) in self.steps.iter().enumerate() {

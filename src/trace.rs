@@ -6,15 +6,26 @@ use std::path::Path;
 
 /// One trace line per executed step. The shape mirrors what an
 /// agentbench-style scorer consumes: step, tool, args hash, status, latency.
+///
+/// Steps in a dependency-scheduled plan also carry their `id` and
+/// `depends_on` list, so a scorer can reconstruct the dependency
+/// graph and check that every step ran only after its dependencies
+/// completed ok (or was skipped naming the one that did not). Both
+/// fields are omitted when absent, so traces of plans without
+/// dependencies keep their earlier shape exactly.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceRecord {
     pub run_id: String,
     pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub tool: String,
     pub permission: String,
     pub args_hash: String,
     pub status: String,
     pub latency_ms: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

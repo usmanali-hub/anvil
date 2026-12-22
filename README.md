@@ -2,7 +2,7 @@
 
 Anvil: a fast, safe agent runtime in Rust.
 
-Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
+Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Or steps can declare `depends_on` ids: each step then runs once its dependencies complete ok, independent ready steps run in parallel on the same pool, and dependents of a step that did not complete ok are skipped with the reason traced. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
 
 ## Why Rust for an agent runtime
 
@@ -21,13 +21,13 @@ plan.json ──► Runtime ──► Policy gate ──► Tool ──► Sandb
                         anvil report
 ```
 
-- `src/plan.rs` — plan parsing and validation with clear errors, including per-step `timeout_ms` and parallel `group` names, plus the batch partitioning the runtime executes.
+- `src/plan.rs` — plan parsing and validation with clear errors, including per-step `timeout_ms`, parallel `group` names, and step `id`/`depends_on` dependency edges (unknown ids, duplicate ids, and cycles are rejected at load, the cycle named in order), plus the batch partitioning the runtime executes for plans without dependencies.
 - `src/policy.rs` — permission levels (ReadOnly, Write, Exec) and the approval policy. ReadOnly always runs. Write and Exec run only when the tool is allow-listed. The policy also carries the resource limits: command timeout, output cap, and `max_workers`, the width of the parallel worker pool.
 - `src/sandbox.rs` — workspace confinement. `..` components, absolute escapes, and symlink escapes are rejected.
 - `src/tools.rs` — the tool trait, argument specs, the registry, and the built-in tools: `read_file`, `write_file`, `list_dir`, `search_text`, `run_command` (timeout with kill, capped output).
-- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
-- `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency. The shape mirrors what an agentbench-style scorer consumes.
-- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials with reasons.
+- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); dependency plans run on a coordinator plus the same bounded pool, dispatching each step when its dependencies have all completed ok and skipping dependents of a step that did not. Denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates, their independent branches, or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
+- `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency, plus step `id` and `depends_on` on dependency-scheduled steps so a scorer can reconstruct the graph. The shape mirrors what an agentbench-style scorer consumes.
+- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials and dependency skips with reasons.
 
 Dependencies: `serde` and `serde_json` only. No async runtime; std threads and channels where needed.
 
@@ -98,6 +98,37 @@ A batch does not spawn a thread per step. It runs on a pool of at most `max_work
 
 What the pool does not bound, stated plainly: it caps worker threads (and with them, concurrently running `run_command` children), not memory. Queued steps' arguments already sit in memory as part of the plan, and each running step can still hold up to its output cap. A hung step occupies its worker until it ends: a `run_command` step is cut off by its timeout, but the file tools run to completion, so a stuck file tool holds its worker indefinitely and the steps queued behind it wait. Workers are spawned per batch, not kept alive across batches, so a plan with many small batches pays a small thread-spawn cost per batch (at most `max_workers` threads). Dispatch is plain index order; there are no priorities.
 
+### Dependency scheduling
+
+A step may carry an `id`, and another step may list that id in `depends_on`. Declaring `depends_on` anywhere switches the whole plan from group/barrier scheduling to dependency scheduling: the graph decides order, and file order no longer implies execution order. A diamond — one root, two branches, one join:
+
+```json
+{"name": "deps-demo", "steps": [
+  {"id": "write-input", "tool": "write_file",
+   "args": {"path": "notes/input.txt", "content": "anvil schedules by dependency\n"}},
+  {"id": "search-input", "tool": "search_text",
+   "args": {"path": "notes", "query": "anvil"}, "depends_on": ["write-input"]},
+  {"id": "list-notes", "tool": "list_dir",
+   "args": {"path": "notes"}, "depends_on": ["write-input"]},
+  {"id": "count-bytes", "tool": "run_command",
+   "args": {"command": "wc -c notes/input.txt"},
+   "depends_on": ["search-input", "list-notes"]}
+]}
+```
+
+Semantics, stated exactly:
+
+- **Ready means dependencies ok.** A step runs only when every step in its `depends_on` completed with status `ok`. Steps with no dependencies are roots and are ready at once. Independent ready steps run in parallel on the same bounded worker pool as groups (`max_workers` from the policy, default 4), dispatched in step-index order as workers free up. A chain of dependencies is therefore sequential by construction, whatever the pool width.
+- **Validation before anything runs.** Duplicate step ids, a `depends_on` entry naming no step, the same dependency listed twice, a blank id, and dependency cycles are all plan errors at load time. A cycle error names the loop in dependency order, for example `dependency cycle: a -> b -> a`; a step depending on itself is a cycle of one.
+- **Skip, don't abort.** If a dependency ends denied, failed, timed out, unknown-tool, or itself skipped, the dependent step is not run. It is recorded with status `skipped_dependency`, latency 0, and a detail naming the dependency and its status (for example `dependency 'write-input' ended with status failed; step not run`). Skips propagate transitively — a skipped step's dependents are skipped naming it — while independent branches keep running. The run summary counts skipped steps separately (`steps_skipped`, and `, N skipped` in the CLI summary line when N is above zero); they are never folded into the failed count.
+- **One scheduling mode per plan.** Groups and `depends_on` cannot be mixed: if any step declares `depends_on`, a `group` name anywhere in the plan is a plan error, rejected rather than silently ignored. A plan with no `depends_on` anywhere behaves exactly as before, including failure isolation (a failed step does not stop later steps; skip semantics belong to dependency edges only).
+- **Trace carries the graph.** Trace records for steps with an `id` or `depends_on` include both fields, so a scorer can reconstruct the DAG and check that every step ran only after its dependencies completed ok, or was skipped naming the one that did not. Steps without them omit the fields, so traces of older plans keep their exact shape. The trace file and run summary stay ordered by step index; `--stream` prints in completion order, with a skip printed when the skip is decided. `anvil report` gains a skipped-steps section when the trace contains any.
+- **Latency accounting.** A step's `latency_ms` measures its execution once a worker picks it up, not its wait for dependencies or a free worker. The run total is wall clock and includes both waits.
+
+What dependency scheduling does not do, stated plainly: the graph is static, fixed by the plan file. Steps cannot spawn new steps, add edges, or pass results to dependents except through the workspace (a dependent reads what its dependency wrote). There are no priorities, no retries, and no "run even if a dependency failed" edge type — every edge requires ok. Two independent steps writing the same path still race, last writer wins, exactly as in a parallel group; order same-path writes with a dependency edge. A hung step holds its worker as before, and now also holds every dependent behind it until it ends or times out.
+
+`examples/deps-plan.json` is the runnable diamond above.
+
 ## Quickstart
 
 ```bash
@@ -123,6 +154,14 @@ mkdir -p /tmp/anvil-par
   --workspace /tmp/anvil-par \
   --policy examples/policy.json \
   --trace /tmp/anvil-par/trace.jsonl \
+  --stream
+
+# run the dependency-scheduling demo (a diamond: root, two branches, join)
+mkdir -p /tmp/anvil-deps
+./target/release/anvil run examples/deps-plan.json \
+  --workspace /tmp/anvil-deps \
+  --policy examples/policy.json \
+  --trace /tmp/anvil-deps/trace.jsonl \
   --stream
 ```
 
@@ -219,6 +258,18 @@ bounded worker pool, 16 x sleep 0.2, wall clock, median of 3 runs, full runtime 
 
 The sleep rows are stable: sequential ranged 3286.81–3311.33 ms, pool=4 ranged 820.87–831.37 ms (speedup 3.98x–4.01x), unbounded ranged 214.59–217.31 ms (speedup 15.20x–15.35x). Pool=4 lands where the arithmetic says it should: sixteen 200 ms sleeps on four workers are four waves, about 800 ms plus spawn overhead, for almost exactly 4x against the sequential baseline. That is the trade the pool makes explicit: unbounded finishes this batch about 3.8x faster than pool=4, at the cost of sixteen concurrent threads and sixteen concurrent child processes. The pool caps that concurrency at a number the operator chose; for wait-bound steps the wall-clock cost is the batch width divided by the pool width, in waves.
 
+Dependency scheduling on a diamond: one root, eight `sleep 0.2` steps depending on it, one join depending on all eight (root and join are instant `true` commands). The same ten steps forced into a chain of dependencies are the sequential baseline; the eight sleeps in one flat parallel group are the increment-4 form, legal here only because root and join do no work a group would need to order against. Each figure is the median of three bench runs, each run itself the median of three plan executions; ranges across the three bench runs below:
+
+```
+dependency scheduling, root + 8 x sleep 0.2 + join, wall clock, median of 3 runs, full runtime path
+chain of dependencies (sequential)    1644.31 ms
+diamond DAG pool=4                     421.24 ms   speedup 3.90x
+flat group pool=4 (8 sleeps only)      409.02 ms   speedup 4.02x
+diamond DAG pool=8                     221.10 ms   speedup 7.44x
+```
+
+The rows are stable: chain ranged 1643.31–1644.73 ms, diamond pool=4 ranged 421.16–424.08 ms (speedup 3.88x–3.90x), flat group ranged 408.90–409.97 ms (speedup 4.01x–4.02x), diamond pool=8 ranged 218.90–222.07 ms (speedup 7.41x–7.51x). Read the pool=4 pair honestly: the diamond lands about 12 ms behind the flat group, and that gap is the two extra `true` command spawns (root and join, roughly 6 ms each on this VM) that the flat form does not run, not scheduler overhead worth measuring at this scale. What the DAG buys over the flat group is not speed on this shape — it is the ordering guarantee: the join cannot start before all eight branches finish ok, and if a branch fails the join is skipped with the reason traced, neither of which a flat group can express. Pool width still governs the wall clock exactly as the waves arithmetic predicts: eight 200 ms sleeps are two waves at pool=4 (about 420 ms) and one wave at pool=8 (about 220 ms), against eight sequential sleeps in the chain (about 1644 ms).
+
 Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the runtime overhead sits in microseconds, far below model latency.
 
 ## Safety model
@@ -228,10 +279,11 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 3. **Command limits.** `run_command` runs with a hard timeout (the child is killed) and capped stdout/stderr. The policy sets the ceiling; a step's `timeout_ms` can only tighten it.
 4. **Trace everything.** Every step lands in the JSONL trace with its status and latency, including denials and timeouts. `anvil report` makes that audit readable.
 5. **Parallelism changes timing, not authority.** A group only overlaps execution. Every step in a batch passes the same policy gate, sandbox, timeout, and trace as a sequential step, and the trace stays in step order so the audit reads the same either way. The worker pool is an operator-set concurrency cap (`max_workers` in the policy): a plan can request a group, but it cannot widen the pool it runs on.
+6. **Dependencies only ever narrow what runs.** A `depends_on` edge can delay a step until its dependencies complete ok, or skip it entirely when one does not; it can never make a denied step run, widen the pool, or reorder a step ahead of its dependencies. Unknown ids, duplicate ids, and cycles are rejected before anything executes, and every skip is traced with the dependency that caused it.
 
 ## Tests
 
-`cargo test` — 38 tests, all passing:
+`cargo test` — 50 tests, all passing:
 
 - permission denial (a denied write creates no file)
 - allowed write then read round-trip
@@ -251,6 +303,7 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - parallel execution: a batch completes every step, outcomes and trace stay in step-index order while the stream follows completion order, a failing or timed-out step does not stop its batch-mates, a denied step in a batch is recorded and creates no file, a barrier step observes the earlier batch's writes, and four parallel sleeps finish in well under half the sequential time
 - streaming: the sink receives every step exactly once, the CLI `--stream` flag emits one trace JSON line per step with the trace file still ordered, and without the flag no trace JSON is printed
 - bounded worker pool: an in-process probe tool records peak concurrency inside a 12-step batch and proves it never exceeds the cap of 3 (and does overlap); a pool of 1 matches sequential execution in stream order, statuses, and wall-clock timing; outcomes and trace stay index-ordered under a pool narrower than the batch while the stream follows completion order; a panicking and a failing step inside a pooled batch are recorded and the steps queued behind them still run; `max_workers: 0` is rejected at policy load, at runtime start, and by the CLI; the default width is 4
+- dependency scheduling: a diamond runs root first and join last with branches between, outcomes and trace index-ordered and carrying `id`/`depends_on`; a chain listed in reverse file order still executes in dependency order and the last step observes the earlier writes; two-step, three-step, and self cycles are rejected naming the loop; unknown, duplicate, repeated, and blank ids are rejected; a failed dependency skips its dependents transitively without running them (their writes never happen), each skip naming the dependency and its status in the outcome and the trace, counted separately from failures; an independent branch completes while another fails, and a join over both is skipped; denied and timed-out dependencies skip their dependents the same way; a probe tool proves the pool cap of 3 holds across twelve simultaneously-ready children and that they overlap; four independent sleeps between root and join overlap in wall clock; a plan without `depends_on` behaves exactly as before (group, barrier, failure isolation, trace lines with no `id`/`depends_on` fields) and the shipped examples still parse; mixing `group` and `depends_on` is rejected; the CLI runs the deps example clean
 
 ## Limits, stated honestly
 
@@ -260,8 +313,9 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - `search_text` is a literal scan, not an index. On very large trees it re-reads files on every call and stops at 5000 files; grep remains slightly faster on the benchmark tree.
 - No `http_get` tool yet; it needs a TLS dependency decision and is planned.
 - Trace args are hashed, not stored, by design. Debugging a run means re-running with the plan in hand.
-- Parallel batches have no dependency graph beyond consecutive groups, and no write coordination: two `write_file` steps in one batch writing the same path race, and the last writer wins with no error. Keep same-path writes in different batches, separated by a barrier. CPU-bound tools in a batch contend for cores, so their speedup is bounded by the machine, as the benchmark row shows.
-- The worker pool bounds threads, not memory or time. Queued steps' arguments are already in memory with the plan; each running step can hold up to its output cap. A hung step keeps its worker until it ends — `run_command` steps are cut off by their timeout, but file tools run to completion, so a stuck file tool can hold a worker indefinitely and stall the steps queued behind it. Workers are spawned per batch rather than kept alive, and dispatch is plain step-index order with no priorities.
+- Parallel batches and independent dependency branches have no write coordination: two `write_file` steps that can run at the same time writing the same path race, and the last writer wins with no error. Keep same-path writes in different batches separated by a barrier, or order them with a `depends_on` edge. CPU-bound tools running concurrently contend for cores, so their speedup is bounded by the machine, as the benchmark row shows.
+- The worker pool bounds threads, not memory or time. Queued steps' arguments are already in memory with the plan; each running step can hold up to its output cap. A hung step keeps its worker until it ends — `run_command` steps are cut off by their timeout, but file tools run to completion, so a stuck file tool can hold a worker indefinitely and stall the steps queued behind it, and in a dependency plan every dependent behind it as well. Workers are spawned per batch (or per dependency run) rather than kept alive, and dispatch is plain step-index order with no priorities.
+- The dependency graph is static. It is fixed by the plan file: no dynamic spawning, no edges added at run time, no result passing between steps except through the workspace, no retries, and no edge type that runs a dependent after a failed dependency. Groups and `depends_on` cannot be mixed in one plan. Skip is final for the run; re-running the plan is the retry.
 
 ## Roadmap
 
@@ -269,7 +323,7 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - MCP client: call external MCP servers as tools, permission-mapped
 - `http_get` with allow-listed hosts
 - OS-level command sandboxing (namespaces on Linux)
-- Dependency-aware scheduling beyond consecutive groups
+- Dynamic step spawning on top of the static dependency graph (a model adapter adding steps as results land)
 - Companion Rust projects (tokenizers, data tools, small services) live in the **rustagent** repository; anvil stays the flagship runtime.
 
 ## License

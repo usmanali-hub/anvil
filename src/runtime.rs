@@ -5,9 +5,10 @@ use crate::tools::{ToolError, ToolRegistry};
 use crate::trace::{args_hash, TraceRecord, TraceWriter};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -18,6 +19,9 @@ pub enum StepStatus {
     Failed,
     Timeout,
     UnknownTool,
+    /// The step was not run because a dependency did not complete
+    /// ok. The outcome detail names that dependency.
+    SkippedDependency,
 }
 
 impl StepStatus {
@@ -28,6 +32,7 @@ impl StepStatus {
             StepStatus::Failed => "failed",
             StepStatus::Timeout => "timeout",
             StepStatus::UnknownTool => "unknown_tool",
+            StepStatus::SkippedDependency => "skipped_dependency",
         }
     }
 }
@@ -35,9 +40,13 @@ impl StepStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct StepOutcome {
     pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub tool: String,
     pub status: StepStatus,
     pub latency_ms: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,6 +62,7 @@ pub struct RunSummary {
     pub steps_denied: usize,
     pub steps_failed: usize,
     pub steps_timeout: usize,
+    pub steps_skipped: usize,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
 }
@@ -87,15 +97,27 @@ impl Runtime {
     /// completion order; the sink is the live view, the file is the
     /// ordered record.
     ///
-    /// Consecutive steps sharing a `group` name run concurrently on
-    /// a bounded worker pool: at most `policy.max_workers` steps of
-    /// a batch execute at once, the rest queue (workers pull steps
-    /// in step-index order). `max_workers: 1` runs a batch exactly
-    /// like sequential execution. Every other step is a sequential
-    /// barrier: it starts only after all earlier batches have
-    /// finished, so it observes their effects. The policy gate
-    /// applies to every step before its tool runs, inside a batch
-    /// exactly as outside one.
+    /// Two scheduling modes, chosen by the plan:
+    ///
+    /// - No `depends_on` anywhere: consecutive steps sharing a
+    ///   `group` name run concurrently on a bounded worker pool (at
+    ///   most `policy.max_workers` steps of a batch at once, the rest
+    ///   queue in step-index order); every other step is a sequential
+    ///   barrier that starts only after all earlier batches finished.
+    /// - Any step declares `depends_on`: the dependency graph
+    ///   decides order. A step becomes ready when every dependency
+    ///   has completed ok; ready steps run on the same bounded pool,
+    ///   dispatched in step-index order as workers free up. Steps
+    ///   with no dependencies are roots and are ready at once, so
+    ///   file order no longer implies execution order. If a
+    ///   dependency ends denied, failed, timed out, unknown, or
+    ///   skipped, its dependents are not run: each is recorded
+    ///   `skipped_dependency` naming the dependency that did not
+    ///   complete ok, and the skip propagates transitively.
+    ///   Independent branches keep running.
+    ///
+    /// Either way the policy gate applies to every step before its
+    /// tool runs, exactly as a sequential step.
     pub fn run_with_sink(
         &self,
         plan: &Plan,
@@ -114,41 +136,27 @@ impl Runtime {
         let mut slots: Vec<Option<StepOutcome>> =
             (0..plan.steps.len()).map(|_| None).collect();
 
-        for batch in plan.execution_batches() {
-            if batch.len() == 1 {
-                let i = batch[0];
-                let outcome = self.run_step_guarded(i, &plan.steps[i]);
-                if let Some(s) = sink.as_deref_mut() {
-                    s(&self.make_record(&run_id, &plan.steps[i], &outcome));
-                }
-                slots[i] = Some(outcome);
-            } else {
-                self.run_batch(&run_id, plan, &batch, &mut slots, &mut sink);
-            }
-            // The trace file is written batch by batch, in step-index
-            // order, once the batch has finished.
-            if let Some(w) = writer.as_mut() {
-                for &i in &batch {
-                    let outcome = slots[i].as_ref().expect("batch step recorded");
-                    let _ = w.write(&self.make_record(&run_id, &plan.steps[i], outcome));
-                }
-            }
+        if plan.has_dependencies() {
+            self.run_dag(&run_id, plan, &mut slots, &mut writer, &mut sink);
+        } else {
+            self.run_batches(&run_id, plan, &mut slots, &mut writer, &mut sink);
         }
 
         let outcomes: Vec<StepOutcome> = slots
             .into_iter()
             .map(|o| o.expect("every step recorded"))
             .collect();
-        let steps_ok = outcomes.iter().filter(|o| o.status == StepStatus::Ok).count();
-        let steps_denied = outcomes
-            .iter()
-            .filter(|o| o.status == StepStatus::Denied)
-            .count();
-        let steps_timeout = outcomes
-            .iter()
-            .filter(|o| o.status == StepStatus::Timeout)
-            .count();
-        let steps_failed = outcomes.len() - steps_ok - steps_denied - steps_timeout;
+        let count = |status: StepStatus| {
+            outcomes.iter().filter(|o| o.status == status).count()
+        };
+        let steps_ok = count(StepStatus::Ok);
+        let steps_denied = count(StepStatus::Denied);
+        let steps_timeout = count(StepStatus::Timeout);
+        let steps_skipped = count(StepStatus::SkippedDependency);
+        // Unknown-tool steps count as failed, as before; skipped
+        // steps are their own count, never folded into failed.
+        let steps_failed =
+            outcomes.len() - steps_ok - steps_denied - steps_timeout - steps_skipped;
         RunSummary {
             run_id,
             plan_name: plan.name.clone(),
@@ -157,9 +165,259 @@ impl Runtime {
             steps_denied,
             steps_failed,
             steps_timeout,
+            steps_skipped,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
         }
+    }
+
+    /// Group/barrier scheduling for plans without `depends_on`:
+    /// batches in order, steps inside a batch concurrently.
+    fn run_batches(
+        &self,
+        run_id: &str,
+        plan: &Plan,
+        slots: &mut [Option<StepOutcome>],
+        writer: &mut Option<TraceWriter>,
+        sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+    ) {
+        for batch in plan.execution_batches() {
+            if batch.len() == 1 {
+                let i = batch[0];
+                let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                if let Some(s) = sink.as_deref_mut() {
+                    s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                }
+                slots[i] = Some(outcome);
+            } else {
+                self.run_batch(run_id, plan, &batch, slots, sink);
+            }
+            // The trace file is written batch by batch, in step-index
+            // order, once the batch has finished.
+            if let Some(w) = writer.as_mut() {
+                for &i in &batch {
+                    let outcome = slots[i].as_ref().expect("batch step recorded");
+                    let _ = w.write(&self.make_record(run_id, &plan.steps[i], outcome));
+                }
+            }
+        }
+    }
+
+    /// Dependency scheduling. A coordinator thread (this one) owns
+    /// the graph state; `min(policy.max_workers, steps)` worker
+    /// threads pull ready steps from a shared queue and report
+    /// outcomes over a channel. The coordinator dispatches a step
+    /// only when all its dependencies completed ok, in step-index
+    /// order among the steps that become ready together, and
+    /// resolves dependents of a non-ok step as
+    /// `skipped_dependency` without dispatching them. The sink
+    /// fires in completion order (skips fire when the skip is
+    /// decided); the trace file is flushed as the longest resolved
+    /// index-ordered prefix, so it stays ordered by step index and
+    /// still lands incrementally.
+    ///
+    /// A step's `latency_ms` measures its execution once a worker
+    /// picks it up, not its wait for dependencies or a free worker;
+    /// the run total is wall clock and includes both. Skipped steps
+    /// record latency 0: they never ran.
+    fn run_dag(
+        &self,
+        run_id: &str,
+        plan: &Plan,
+        slots: &mut [Option<StepOutcome>],
+        writer: &mut Option<TraceWriter>,
+        sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+    ) {
+        let n = plan.steps.len();
+        let deps = plan.dependency_indices();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, step_deps) in deps.iter().enumerate() {
+            for &d in step_deps {
+                dependents[d].push(i);
+            }
+        }
+        // Dependencies still owed an ok before the step is ready.
+        let mut remaining: Vec<usize> = deps.iter().map(|d| d.len()).collect();
+        let workers = self.policy.max_workers.min(n);
+        let queue: Arc<(Mutex<VecDeque<Option<usize>>>, Condvar)> =
+            Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        let (tx, rx) = mpsc::channel::<(usize, StepOutcome)>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let queue = Arc::clone(&queue);
+                scope.spawn(move || loop {
+                    let item = {
+                        let (lock, cvar) = &*queue;
+                        let mut guard = lock.lock().unwrap();
+                        loop {
+                            if let Some(item) = guard.pop_front() {
+                                break item;
+                            }
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                    };
+                    match item {
+                        None => break,
+                        Some(i) => {
+                            let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                            if tx.send((i, outcome)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(tx);
+
+            let dispatch = |ready: &[usize]| {
+                let (lock, cvar) = &*queue;
+                let mut guard = lock.lock().unwrap();
+                for &i in ready {
+                    guard.push_back(Some(i));
+                }
+                cvar.notify_all();
+            };
+
+            // Roots first, in step-index order.
+            let roots: Vec<usize> = (0..n).filter(|&i| remaining[i] == 0).collect();
+            dispatch(&roots);
+
+            let mut resolved = 0usize;
+            let mut next_trace = 0usize;
+            while resolved < n {
+                let (i, outcome) = match rx.recv() {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let status = outcome.status;
+                if let Some(s) = sink.as_deref_mut() {
+                    s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                }
+                slots[i] = Some(outcome);
+                resolved += 1;
+
+                if status == StepStatus::Ok {
+                    let mut ready: Vec<usize> = Vec::new();
+                    for &d in &dependents[i] {
+                        // A dependent already skipped through another
+                        // failed dependency stays skipped; this ok
+                        // does not revive it.
+                        if slots[d].is_some() {
+                            continue;
+                        }
+                        remaining[d] -= 1;
+                        if remaining[d] == 0 {
+                            ready.push(d);
+                        }
+                    }
+                    ready.sort_unstable();
+                    dispatch(&ready);
+                } else {
+                    // Skip cascade: every unresolved dependent of a
+                    // non-ok step is skipped, transitively, in
+                    // step-index order. A dependent can never have
+                    // been dispatched already: dispatch requires all
+                    // dependencies ok, and this one was not.
+                    let mut frontier: Vec<(usize, usize)> =
+                        dependents[i].iter().map(|&d| (d, i)).collect();
+                    while !frontier.is_empty() {
+                        frontier.sort_unstable();
+                        let mut next_frontier: Vec<(usize, usize)> = Vec::new();
+                        for (d, failed_dep) in frontier {
+                            if slots[d].is_some() {
+                                continue;
+                            }
+                            let dep_name = plan.steps[failed_dep]
+                                .id
+                                .clone()
+                                .unwrap_or_else(|| format!("step {failed_dep}"));
+                            let dep_status = slots[failed_dep]
+                                .as_ref()
+                                .map(|o| o.status.as_str())
+                                .unwrap_or("not ok");
+                            let outcome = Self::outcome(
+                                d,
+                                &plan.steps[d],
+                                StepStatus::SkippedDependency,
+                                0.0,
+                                None,
+                                Some(format!(
+                                    "dependency '{dep_name}' ended with status \
+                                     {dep_status}; step not run"
+                                )),
+                            );
+                            if let Some(s) = sink.as_deref_mut() {
+                                s(&self.make_record(run_id, &plan.steps[d], &outcome));
+                            }
+                            slots[d] = Some(outcome);
+                            resolved += 1;
+                            next_frontier
+                                .extend(dependents[d].iter().map(|&e| (e, d)));
+                        }
+                        frontier = next_frontier;
+                    }
+                }
+
+                // Flush the resolved index-ordered prefix to the
+                // trace file.
+                if let Some(w) = writer.as_mut() {
+                    while next_trace < n {
+                        match &slots[next_trace] {
+                            Some(outcome) => {
+                                let _ = w.write(&self.make_record(
+                                    run_id,
+                                    &plan.steps[next_trace],
+                                    outcome,
+                                ));
+                                next_trace += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            // A step left unresolved because every worker ended
+            // without reporting (the panic guard makes this
+            // unreachable in practice) is recorded as failed rather
+            // than silently dropped or waited on forever.
+            for i in 0..n {
+                if slots[i].is_none() {
+                    let outcome = Self::outcome(
+                        i,
+                        &plan.steps[i],
+                        StepStatus::Failed,
+                        0.0,
+                        None,
+                        Some("scheduler ended without a result".to_string()),
+                    );
+                    if let Some(s) = sink.as_deref_mut() {
+                        s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                    }
+                    slots[i] = Some(outcome);
+                }
+            }
+            if let Some(w) = writer.as_mut() {
+                while next_trace < n {
+                    let outcome = slots[next_trace].as_ref().expect("step recorded");
+                    let _ = w.write(&self.make_record(run_id, &plan.steps[next_trace], outcome));
+                    next_trace += 1;
+                }
+            }
+
+            // Stop the workers.
+            {
+                let (lock, cvar) = &*queue;
+                let mut guard = lock.lock().unwrap();
+                guard.clear();
+                for _ in 0..workers {
+                    guard.push_back(None);
+                }
+                cvar.notify_all();
+            }
+        });
     }
 
     /// Run one parallel batch on a bounded worker pool. The batch
@@ -215,15 +473,35 @@ impl Runtime {
         // than silently dropped.
         for &i in batch {
             if slots[i].is_none() {
-                slots[i] = Some(StepOutcome {
-                    step: i,
-                    tool: plan.steps[i].tool.clone(),
-                    status: StepStatus::Failed,
-                    latency_ms: 0.0,
-                    result: None,
-                    detail: Some("step thread ended without a result".to_string()),
-                });
+                slots[i] = Some(Self::outcome(
+                    i,
+                    &plan.steps[i],
+                    StepStatus::Failed,
+                    0.0,
+                    None,
+                    Some("step thread ended without a result".to_string()),
+                ));
             }
+        }
+    }
+
+    fn outcome(
+        step: usize,
+        call: &ToolCall,
+        status: StepStatus,
+        latency_ms: f64,
+        result: Option<Value>,
+        detail: Option<String>,
+    ) -> StepOutcome {
+        StepOutcome {
+            step,
+            id: call.id.clone(),
+            tool: call.tool.clone(),
+            status,
+            latency_ms,
+            depends_on: call.depends_on.clone(),
+            result,
+            detail,
         }
     }
 
@@ -231,6 +509,7 @@ impl Runtime {
         TraceRecord {
             run_id: run_id.to_string(),
             step: outcome.step,
+            id: call.id.clone(),
             tool: call.tool.clone(),
             permission: self
                 .registry
@@ -240,6 +519,7 @@ impl Runtime {
             args_hash: args_hash(&call.args),
             status: outcome.status.as_str().to_string(),
             latency_ms: outcome.latency_ms,
+            depends_on: call.depends_on.clone(),
             detail: outcome.detail.clone(),
         }
     }
@@ -252,26 +532,28 @@ impl Runtime {
             self.run_step(step, call)
         })) {
             Ok(outcome) => outcome,
-            Err(_) => StepOutcome {
+            Err(_) => Self::outcome(
                 step,
-                tool: call.tool.clone(),
-                status: StepStatus::Failed,
-                latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-                result: None,
-                detail: Some(format!("tool '{}' panicked", call.tool)),
-            },
+                call,
+                StepStatus::Failed,
+                started.elapsed().as_secs_f64() * 1000.0,
+                None,
+                Some(format!("tool '{}' panicked", call.tool)),
+            ),
         }
     }
 
     fn run_step(&self, step: usize, call: &ToolCall) -> StepOutcome {
         let started = Instant::now();
-        let done = |status: StepStatus, result: Option<Value>, detail: Option<String>| StepOutcome {
-            step,
-            tool: call.tool.clone(),
-            status,
-            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-            result,
-            detail,
+        let done = |status: StepStatus, result: Option<Value>, detail: Option<String>| {
+            Self::outcome(
+                step,
+                call,
+                status,
+                started.elapsed().as_secs_f64() * 1000.0,
+                result,
+                detail,
+            )
         };
 
         let tool = match self.registry.get(&call.tool) {

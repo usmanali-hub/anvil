@@ -17,6 +17,8 @@ pub struct TraceLine {
     #[serde(default)]
     pub step: usize,
     #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
     pub tool: String,
     #[serde(default)]
     pub permission: String,
@@ -26,6 +28,8 @@ pub struct TraceLine {
     pub status: String,
     #[serde(default)]
     pub latency_ms: f64,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     #[serde(default)]
     pub detail: Option<String>,
 }
@@ -48,6 +52,7 @@ pub struct Report {
     pub slowest: Vec<TraceLine>,
     pub denied: Vec<TraceLine>,
     pub timed_out: Vec<TraceLine>,
+    pub skipped: Vec<TraceLine>,
     pub total_latency_ms: f64,
 }
 
@@ -79,6 +84,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut latencies: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut denied = Vec::new();
     let mut timed_out = Vec::new();
+    let mut skipped = Vec::new();
     let mut total_latency_ms = 0.0;
     for rec in &records {
         *by_status.entry(rec.status.clone()).or_insert(0) += 1;
@@ -87,6 +93,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         match rec.status.as_str() {
             "denied" => denied.push(rec.clone()),
             "timeout" => timed_out.push(rec.clone()),
+            "skipped_dependency" => skipped.push(rec.clone()),
             _ => {}
         }
     }
@@ -128,6 +135,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         slowest,
         denied,
         timed_out,
+        skipped,
         total_latency_ms,
     }
 }
@@ -217,6 +225,21 @@ pub fn render(report: &Report, source: &str) -> String {
             rec.latency_ms,
             rec.detail.as_deref().unwrap_or("(no detail recorded)")
         );
+    }
+    // Only dependency-scheduled runs have skipped steps; the section
+    // appears only then, so reports on older traces render exactly
+    // as before.
+    if !report.skipped.is_empty() {
+        let _ = writeln!(out, "\nskipped steps (dependency did not complete ok):");
+        for rec in &report.skipped {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {}",
+                rec.step,
+                rec.tool,
+                rec.detail.as_deref().unwrap_or("(no reason recorded)")
+            );
+        }
     }
     out
 }

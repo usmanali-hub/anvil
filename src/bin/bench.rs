@@ -17,6 +17,14 @@
 //!    sequentially, in one group under `max_workers: 4`, and in one
 //!    group with the pool at batch width (effectively unbounded),
 //!    median of 3 wall-clock runs each.
+//! 5. Dependency scheduling: a diamond DAG (one root, eight parallel
+//!    `sleep 0.2` steps depending on it, one join depending on all
+//!    eight) against the same steps forced into a sequential chain
+//!    of dependencies, and against the increment-4 flat form (the
+//!    eight sleeps in one group; a flat group cannot express the
+//!    root/join ordering, and both are instant `true` commands, so
+//!    the eight sleeps are the comparable work). The DAG runs under
+//!    the default pool of 4 and a pool of 8; median of 3 each.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -276,6 +284,96 @@ fn bench_pool() {
     );
 }
 
+fn bench_deps() {
+    let runs = 3;
+    let branches = 8;
+
+    // The same ten steps three ways. Root and join are instant
+    // `true` commands; the eight middle steps sleep 0.2 s each.
+    // Chain: each sleep depends on the previous one, so the DAG
+    // itself forces sequential execution (about 1600 ms). Diamond:
+    // every sleep depends only on the root and the join depends on
+    // all eight, so the sleeps overlap as far as the pool allows
+    // (two waves at pool=4, one wave at pool=8). Flat: the eight
+    // sleeps in one parallel group, the increment-4 form, which is
+    // legal here only because root and join do no work a group
+    // would need to order against.
+    let ws = std::env::temp_dir().join("anvil-bench-deps-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let mut chain_steps = vec![
+        r#"{"id":"root","tool":"run_command","args":{"command":"true"}}"#.to_string(),
+    ];
+    for i in 0..branches {
+        let dep = if i == 0 {
+            "root".to_string()
+        } else {
+            format!("s{}", i - 1)
+        };
+        chain_steps.push(format!(
+            r#"{{"id":"s{i}","tool":"run_command","args":{{"command":"sleep 0.2"}},"depends_on":["{dep}"]}}"#
+        ));
+    }
+    chain_steps.push(format!(
+        r#"{{"id":"join","tool":"run_command","args":{{"command":"true"}},"depends_on":["s{}"]}}"#,
+        branches - 1
+    ));
+    let chain_json = format!(
+        "{{\"name\":\"bench-deps-chain\",\"steps\":[{}]}}",
+        chain_steps.join(",")
+    );
+
+    let mut dag_steps = vec![
+        r#"{"id":"root","tool":"run_command","args":{"command":"true"}}"#.to_string(),
+    ];
+    for i in 0..branches {
+        dag_steps.push(format!(
+            r#"{{"id":"s{i}","tool":"run_command","args":{{"command":"sleep 0.2"}},"depends_on":["root"]}}"#
+        ));
+    }
+    let branch_ids: Vec<String> = (0..branches).map(|i| format!("\"s{i}\"")).collect();
+    dag_steps.push(format!(
+        r#"{{"id":"join","tool":"run_command","args":{{"command":"true"}},"depends_on":[{}]}}"#,
+        branch_ids.join(",")
+    ));
+    let dag_json = format!(
+        "{{\"name\":\"bench-deps-dag\",\"steps\":[{}]}}",
+        dag_steps.join(",")
+    );
+
+    let flat_json = format!(
+        "{{\"name\":\"bench-deps-flat\",\"steps\":[{}]}}",
+        vec![r#"{"tool":"run_command","args":{"command":"sleep 0.2"},"group":"sleeps"}"#; branches]
+            .join(",")
+    );
+
+    let chain_plan = Plan::from_str(&chain_json).unwrap();
+    let dag_plan = Plan::from_str(&dag_json).unwrap();
+    let flat_plan = Plan::from_str(&flat_json).unwrap();
+
+    let pool4_runtime = Runtime::new(builtin_tools(), &ws, pooled_policy(4)).unwrap();
+    let pool8_runtime = Runtime::new(builtin_tools(), &ws, pooled_policy(branches)).unwrap();
+
+    let chain = bench_plan_wall(&pool4_runtime, &chain_plan, runs, branches + 2);
+    let dag4 = bench_plan_wall(&pool4_runtime, &dag_plan, runs, branches + 2);
+    let flat4 = bench_plan_wall(&pool4_runtime, &flat_plan, runs, branches);
+    let dag8 = bench_plan_wall(&pool8_runtime, &dag_plan, runs, branches + 2);
+    println!("\ndependency scheduling, root + 8 x sleep 0.2 + join, wall clock, median of {runs} runs, full runtime path");
+    println!("chain of dependencies (sequential)   {chain:>8.2} ms");
+    println!(
+        "diamond DAG pool=4                   {dag4:>8.2} ms   speedup {:.2}x",
+        chain / dag4
+    );
+    println!(
+        "flat group pool=4 (8 sleeps only)    {flat4:>8.2} ms   speedup {:.2}x",
+        chain / flat4
+    );
+    println!(
+        "diamond DAG pool=8                   {dag8:>8.2} ms   speedup {:.2}x",
+        chain / dag8
+    );
+}
+
 fn main() {
     let n = 1000;
     println!("anvil tool-call overhead, {n} calls each, full runtime path");
@@ -289,4 +387,5 @@ fn main() {
     bench_search();
     bench_parallel();
     bench_pool();
+    bench_deps();
 }

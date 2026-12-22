@@ -151,14 +151,23 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 .unwrap_or_default()
         );
     }
+    // The skipped count appears only when a dependency-scheduled
+    // plan actually skipped steps, so output for other plans is
+    // unchanged.
+    let skipped = if summary.steps_skipped > 0 {
+        format!(", {} skipped", summary.steps_skipped)
+    } else {
+        String::new()
+    };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
         summary.steps_denied,
         summary.steps_failed,
         summary.steps_timeout,
+        skipped,
         summary.total_latency_ms
     );
     if summary.steps_failed > 0 || summary.steps_timeout > 0 {
