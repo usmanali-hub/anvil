@@ -31,6 +31,8 @@ pub struct TraceLine {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
+    pub resolved_from: Vec<String>,
+    #[serde(default)]
     pub detail: Option<String>,
 }
 
@@ -53,6 +55,7 @@ pub struct Report {
     pub denied: Vec<TraceLine>,
     pub timed_out: Vec<TraceLine>,
     pub skipped: Vec<TraceLine>,
+    pub fed_by: Vec<TraceLine>,
     pub total_latency_ms: f64,
 }
 
@@ -85,11 +88,15 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut denied = Vec::new();
     let mut timed_out = Vec::new();
     let mut skipped = Vec::new();
+    let mut fed_by = Vec::new();
     let mut total_latency_ms = 0.0;
     for rec in &records {
         *by_status.entry(rec.status.clone()).or_insert(0) += 1;
         latencies.entry(rec.tool.clone()).or_default().push(rec.latency_ms);
         total_latency_ms += rec.latency_ms;
+        if !rec.resolved_from.is_empty() {
+            fed_by.push(rec.clone());
+        }
         match rec.status.as_str() {
             "denied" => denied.push(rec.clone()),
             "timeout" => timed_out.push(rec.clone()),
@@ -136,6 +143,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         denied,
         timed_out,
         skipped,
+        fed_by,
         total_latency_ms,
     }
 }
@@ -225,6 +233,21 @@ pub fn render(report: &Report, source: &str) -> String {
             rec.latency_ms,
             rec.detail.as_deref().unwrap_or("(no detail recorded)")
         );
+    }
+    // Only runs with result passing have fed steps; the section
+    // appears only then, so reports on older traces render exactly
+    // as before.
+    if !report.fed_by.is_empty() {
+        let _ = writeln!(out, "\nsteps fed by earlier outputs:");
+        for rec in &report.fed_by {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} resolved_from {}",
+                rec.step,
+                rec.tool,
+                rec.resolved_from.join(", ")
+            );
+        }
     }
     // Only dependency-scheduled runs have skipped steps; the section
     // appears only then, so reports on older traces render exactly

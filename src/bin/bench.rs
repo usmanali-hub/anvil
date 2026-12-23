@@ -25,6 +25,18 @@
 //!    root/join ordering, and both are instant `true` commands, so
 //!    the eight sleeps are the comparable work). The DAG runs under
 //!    the default pool of 4 and a pool of 8; median of 3 each.
+//! 6. Result passing: a three-stage pipeline (search, read the top
+//!    hit by referenced path, write a summary embedding the read
+//!    content) as one plan with output references, against the
+//!    baseline of three separate plans with the caller copying
+//!    values between them by hand (plan parsing included both
+//!    ways: one parse against three), and against the same
+//!    dependency plan with literal args, which separates the
+//!    scheduler's cost from the substitution's. Plus the substitution
+//!    overhead isolated: a 200-step dependency chain of list_dir
+//!    steps taking their path argument by reference, against the
+//!    same chain with literal args. Median and range over repeated
+//!    runs, the two sides interleaved so machine drift hits both.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -374,6 +386,180 @@ fn bench_deps() {
     );
 }
 
+/// Median and (min, max) range of a set of wall-clock runs.
+fn median_range(mut values: Vec<f64>) -> (f64, f64, f64) {
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (values[values.len() / 2], values[0], values[values.len() - 1])
+}
+
+fn bench_refs() {
+    // Pipeline workspace: fifty small files under notes/, one of
+    // them carrying the needle the search stage looks for.
+    let ws = std::env::temp_dir().join("anvil-bench-refs-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    let notes = ws.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    for i in 0..50 {
+        let content = if i == 37 {
+            "the anvil-needle marks this file\nsummary source line\n".to_string()
+        } else {
+            "ordinary filler text for the pipeline benchmark\n".repeat(4)
+        };
+        std::fs::write(notes.join(format!("file{i:02}.txt")), content).unwrap();
+    }
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+
+    // One plan, values passed by reference: read takes its path
+    // from the search output, write embeds the search count and
+    // the read content by template.
+    let pipeline_json = r#"{"name":"bench-refs-pipeline","steps":[
+        {"id":"search","tool":"search_text","args":{"query":"anvil-needle","path":"notes"}},
+        {"id":"read","tool":"read_file","args":{"path":{"$from_step":"search","path":"matches.0.path"}},"depends_on":["search"]},
+        {"id":"summary","tool":"write_file","args":{"path":"summary.txt","content":"matches={{steps.search.output.total_matches}}\n{{steps.read.output.content}}"},"depends_on":["search","read"]}
+    ]}"#;
+
+    let run_pipeline = |runtime: &Runtime| {
+        let plan = Plan::from_str(pipeline_json).unwrap();
+        let summary = runtime.run(&plan, None);
+        assert_eq!(summary.steps_ok, 3, "refs pipeline bench step failed");
+    };
+    // Baseline: the same three stages as three separate plans,
+    // the caller extracting each value and building the next plan
+    // by hand, which is what result passing replaces.
+    let run_manual = |runtime: &Runtime| {
+        let search = Plan::from_str(
+            r#"{"name":"bench-manual-search","steps":[{"tool":"search_text","args":{"query":"anvil-needle","path":"notes"}}]}"#,
+        )
+        .unwrap();
+        let summary = runtime.run(&search, None);
+        assert_eq!(summary.steps_ok, 1, "manual search bench step failed");
+        let result = summary.outcomes[0].result.as_ref().unwrap();
+        let total = result["total_matches"].as_u64().unwrap();
+        let hit = result["matches"][0]["path"].as_str().unwrap().to_string();
+        let read = Plan::from_str(&format!(
+            r#"{{"name":"bench-manual-read","steps":[{{"tool":"read_file","args":{{"path":{}}}}}]}}"#,
+            serde_json::to_string(&hit).unwrap()
+        ))
+        .unwrap();
+        let summary = runtime.run(&read, None);
+        assert_eq!(summary.steps_ok, 1, "manual read bench step failed");
+        let content = summary.outcomes[0].result.as_ref().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let write = Plan::from_str(&format!(
+            r#"{{"name":"bench-manual-write","steps":[{{"tool":"write_file","args":{{"path":"summary.txt","content":{}}}}}]}}"#,
+            serde_json::to_string(&format!("matches={total}\n{content}")).unwrap()
+        ))
+        .unwrap();
+        let summary = runtime.run(&write, None);
+        assert_eq!(summary.steps_ok, 1, "manual write bench step failed");
+    };
+
+    // The same dependency plan with literal args, for a caller who
+    // already knows the values: identical scheduling to the
+    // reference plan, no substitution. This row separates the
+    // scheduler's cost from the substitution's.
+    let literal_json = r#"{"name":"bench-refs-literal","steps":[
+        {"id":"search","tool":"search_text","args":{"query":"anvil-needle","path":"notes"}},
+        {"id":"read","tool":"read_file","args":{"path":"notes/file37.txt"},"depends_on":["search"]},
+        {"id":"summary","tool":"write_file","args":{"path":"summary.txt","content":"matches=1\nthe anvil-needle marks this file\nsummary source line\n"},"depends_on":["search","read"]}
+    ]}"#;
+    let run_literal = |runtime: &Runtime| {
+        let plan = Plan::from_str(literal_json).unwrap();
+        let summary = runtime.run(&plan, None);
+        assert_eq!(summary.steps_ok, 3, "literal pipeline bench step failed");
+    };
+
+    // Warm all sides, then interleave timed runs, rotating which
+    // side goes first so drift and cache state hit all three.
+    run_pipeline(&runtime);
+    run_manual(&runtime);
+    run_literal(&runtime);
+    let runs = 101;
+    let sides: [&dyn Fn(&Runtime); 3] = [&run_pipeline, &run_manual, &run_literal];
+    let mut times_ms: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for i in 0..runs {
+        for slot in 0..3 {
+            let side = (i + slot) % 3;
+            let started = Instant::now();
+            sides[side](&runtime);
+            times_ms[side].push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    let [pipeline_ms, manual_ms, literal_ms] = times_ms;
+    let (pipe_med, pipe_lo, pipe_hi) = median_range(pipeline_ms);
+    let (man_med, man_lo, man_hi) = median_range(manual_ms);
+    let (lit_med, lit_lo, lit_hi) = median_range(literal_ms);
+    println!("\nresult passing, 3-stage pipeline search -> read top hit -> write summary, median of {runs} runs, full runtime path");
+    println!("one plan with output references    {pipe_med:>8.3} ms   range {pipe_lo:.3}-{pipe_hi:.3} ms");
+    println!("one plan, literal args, same DAG   {lit_med:>8.3} ms   range {lit_lo:.3}-{lit_hi:.3} ms");
+    println!("three plans, values copied by hand {man_med:>8.3} ms   range {man_lo:.3}-{man_hi:.3} ms");
+
+    // Substitution overhead isolated: a chain of 200 list_dir
+    // steps, each depending on the previous. One chain passes its
+    // path argument by reference to the previous step's output;
+    // the other carries the same value as a literal. Scheduling,
+    // tools, and workspace are identical, so the difference is
+    // the substitution work (199 references).
+    let steps = 200;
+    let build_chain = |by_reference: bool| {
+        let mut parts = vec![
+            r#"{"id":"s0","tool":"list_dir","args":{"path":"."}}"#.to_string(),
+        ];
+        for i in 1..steps {
+            let args = if by_reference {
+                format!(r#"{{"path":{{"$from_step":"s{}","path":"path"}}}}"#, i - 1)
+            } else {
+                r#"{"path":"."}"#.to_string()
+            };
+            parts.push(format!(
+                r#"{{"id":"s{i}","tool":"list_dir","args":{args},"depends_on":["s{}"]}}"#,
+                i - 1
+            ));
+        }
+        Plan::from_str(&format!(
+            "{{\"name\":\"bench-refs-chain\",\"steps\":[{}]}}",
+            parts.join(",")
+        ))
+        .unwrap()
+    };
+    let literal_plan = build_chain(false);
+    let reference_plan = build_chain(true);
+    let chain_runs = 51;
+    let mut literal_ms = Vec::with_capacity(chain_runs);
+    let mut reference_ms = Vec::with_capacity(chain_runs);
+    for i in 0..chain_runs {
+        let plans: [&Plan; 2] = if i % 2 == 0 {
+            [&literal_plan, &reference_plan]
+        } else {
+            [&reference_plan, &literal_plan]
+        };
+        let mut times = [0.0; 2];
+        for (slot, plan) in plans.iter().enumerate() {
+            let started = Instant::now();
+            let summary = runtime.run(plan, None);
+            times[slot] = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(summary.steps_ok, steps, "refs chain bench step failed");
+        }
+        if i % 2 == 0 {
+            literal_ms.push(times[0]);
+            reference_ms.push(times[1]);
+        } else {
+            reference_ms.push(times[0]);
+            literal_ms.push(times[1]);
+        }
+    }
+    let (lit_med, lit_lo, lit_hi) = median_range(literal_ms);
+    let (ref_med, ref_lo, ref_hi) = median_range(reference_ms);
+    println!("\nsubstitution overhead, {steps}-step list_dir chain, median of {chain_runs} runs, full runtime path");
+    println!("literal args        {lit_med:>8.3} ms   range {lit_lo:.3}-{lit_hi:.3} ms");
+    println!(
+        "reference args      {ref_med:>8.3} ms   range {ref_lo:.3}-{ref_hi:.3} ms   overhead {:+.2} us per reference",
+        (ref_med - lit_med) * 1000.0 / (steps - 1) as f64
+    );
+}
+
 fn main() {
     let n = 1000;
     println!("anvil tool-call overhead, {n} calls each, full runtime path");
@@ -388,4 +574,5 @@ fn main() {
     bench_parallel();
     bench_pool();
     bench_deps();
+    bench_refs();
 }

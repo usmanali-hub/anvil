@@ -1,11 +1,12 @@
 use crate::plan::{Plan, ToolCall};
+use crate::refs::{resolve_references, ResolveError};
 use crate::policy::Policy;
 use crate::sandbox::Sandbox;
 use crate::tools::{ToolError, ToolRegistry};
 use crate::trace::{args_hash, TraceRecord, TraceWriter};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -47,6 +48,18 @@ pub struct StepOutcome {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Ids of earlier steps whose outputs were substituted into
+    /// this step's args at dispatch, deduplicated in first-use
+    /// order. Empty when the step ran on literal args, and when
+    /// it never ran (skipped, or its references could not be
+    /// resolved): nothing fed a step that did not run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved_from: Vec<String>,
+    /// Hash of the args the tool actually saw (after
+    /// substitution), carried for the trace record. Not part of
+    /// the summary JSON; the trace is where it belongs.
+    #[serde(skip)]
+    pub args_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +129,18 @@ impl Runtime {
     ///   complete ok, and the skip propagates transitively.
     ///   Independent branches keep running.
     ///
+    /// Result passing rides on the dependency mode: a step's args
+    /// may reference the output of an earlier step it directly
+    /// depends on (see `refs.rs`). Substitution happens at
+    /// dispatch, from the completed `ok` outputs, before the
+    /// policy gate and the tool see the args, so substituted
+    /// values pass the same gate, sandbox, and validation as
+    /// literal ones. A referenced step that did not complete ok
+    /// skips the referencing step through the ordinary dependency
+    /// rule; a path missing from an `ok` output fails the step
+    /// without running it. Either way no placeholder ever reaches
+    /// a tool.
+    ///
     /// Either way the policy gate applies to every step before its
     /// tool runs, exactly as a sequential step.
     pub fn run_with_sink(
@@ -136,7 +161,7 @@ impl Runtime {
         let mut slots: Vec<Option<StepOutcome>> =
             (0..plan.steps.len()).map(|_| None).collect();
 
-        if plan.has_dependencies() {
+        if plan.has_dependencies() || plan.has_references() {
             self.run_dag(&run_id, plan, &mut slots, &mut writer, &mut sink);
         } else {
             self.run_batches(&run_id, plan, &mut slots, &mut writer, &mut sink);
@@ -184,7 +209,8 @@ impl Runtime {
         for batch in plan.execution_batches() {
             if batch.len() == 1 {
                 let i = batch[0];
-                let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                let outcome =
+                    self.run_step_guarded(i, &plan.steps[i], &plan.steps[i].args, Vec::new());
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
@@ -210,7 +236,14 @@ impl Runtime {
     /// only when all its dependencies completed ok, in step-index
     /// order among the steps that become ready together, and
     /// resolves dependents of a non-ok step as
-    /// `skipped_dependency` without dispatching them. The sink
+    /// `skipped_dependency` without dispatching them. Dispatch is
+    /// also where output references are substituted: the
+    /// coordinator holds every completed `ok` output by step id
+    /// and hands workers concrete args, so a worker never sees a
+    /// reference. A step whose references cannot be resolved (a
+    /// path missing from an `ok` output) is resolved locally as
+    /// `failed` with latency 0 and never dispatched; its
+    /// dependents then skip through the ordinary cascade. The sink
     /// fires in completion order (skips fire when the skip is
     /// decided); the trace file is flushed as the longest resolved
     /// index-ordered prefix, so it stays ordered by step index and
@@ -239,8 +272,12 @@ impl Runtime {
         // Dependencies still owed an ok before the step is ready.
         let mut remaining: Vec<usize> = deps.iter().map(|d| d.len()).collect();
         let workers = self.policy.max_workers.min(n);
-        let queue: Arc<(Mutex<VecDeque<Option<usize>>>, Condvar)> =
-            Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
+        // Queue items carry the step index, its args after
+        // reference substitution, and the ids that fed it.
+        let queue: Arc<(
+            Mutex<VecDeque<Option<(usize, Value, Vec<String>)>>>,
+            Condvar,
+        )> = Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
         let (tx, rx) = mpsc::channel::<(usize, StepOutcome)>();
 
         std::thread::scope(|scope| {
@@ -260,8 +297,9 @@ impl Runtime {
                     };
                     match item {
                         None => break,
-                        Some(i) => {
-                            let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                        Some((i, args, resolved_from)) => {
+                            let outcome =
+                                self.run_step_guarded(i, &plan.steps[i], &args, resolved_from);
                             if tx.send((i, outcome)).is_err() {
                                 break;
                             }
@@ -271,27 +309,38 @@ impl Runtime {
             }
             drop(tx);
 
-            let dispatch = |ready: &[usize]| {
-                let (lock, cvar) = &*queue;
-                let mut guard = lock.lock().unwrap();
-                for &i in ready {
-                    guard.push_back(Some(i));
-                }
-                cvar.notify_all();
-            };
+            // Outputs of completed ok steps, by id, for reference
+            // substitution at dispatch. Held for the whole run:
+            // any later step may reference any earlier dependency,
+            // so outputs cannot be dropped early. That is the
+            // memory cost of result passing, stated in the README.
+            let mut outputs: HashMap<String, Value> = HashMap::new();
+            // Outcomes resolved by the coordinator itself (a step
+            // whose references could not be resolved), processed
+            // through the same path as worker outcomes so their
+            // dependents skip exactly as for a failed step.
+            let mut local: VecDeque<(usize, StepOutcome)> = VecDeque::new();
 
             // Roots first, in step-index order.
             let roots: Vec<usize> = (0..n).filter(|&i| remaining[i] == 0).collect();
-            dispatch(&roots);
+            Self::dispatch_ready(&queue, plan, &outputs, &roots, &mut local);
 
             let mut resolved = 0usize;
             let mut next_trace = 0usize;
             while resolved < n {
-                let (i, outcome) = match rx.recv() {
-                    Ok(pair) => pair,
-                    Err(_) => break,
+                let (i, outcome) = match local.pop_front() {
+                    Some(pair) => pair,
+                    None => match rx.recv() {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    },
                 };
                 let status = outcome.status;
+                if status == StepStatus::Ok {
+                    if let (Some(id), Some(result)) = (&plan.steps[i].id, &outcome.result) {
+                        outputs.insert(id.clone(), result.clone());
+                    }
+                }
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
@@ -313,7 +362,7 @@ impl Runtime {
                         }
                     }
                     ready.sort_unstable();
-                    dispatch(&ready);
+                    Self::dispatch_ready(&queue, plan, &outputs, &ready, &mut local);
                 } else {
                     // Skip cascade: every unresolved dependent of a
                     // non-ok step is skipped, transitively, in
@@ -347,6 +396,8 @@ impl Runtime {
                                     "dependency '{dep_name}' ended with status \
                                      {dep_status}; step not run"
                                 )),
+                                Vec::new(),
+                                args_hash(&plan.steps[d].args),
                             );
                             if let Some(s) = sink.as_deref_mut() {
                                 s(&self.make_record(run_id, &plan.steps[d], &outcome));
@@ -392,6 +443,8 @@ impl Runtime {
                         0.0,
                         None,
                         Some("scheduler ended without a result".to_string()),
+                        Vec::new(),
+                        args_hash(&plan.steps[i].args),
                     );
                     if let Some(s) = sink.as_deref_mut() {
                         s(&self.make_record(run_id, &plan.steps[i], &outcome));
@@ -418,6 +471,61 @@ impl Runtime {
                 cvar.notify_all();
             }
         });
+    }
+
+    /// Substitute output references for each ready step and queue
+    /// it for a worker with concrete args. A step whose references
+    /// cannot be resolved is not queued: it is handed back through
+    /// `local` as an outcome the coordinator processes like any
+    /// other, `skipped_dependency` when the referenced step has
+    /// no `ok` output (the backstop for plans built without
+    /// validation; a validated plan skips such a step through its
+    /// dependency edge before it is ever ready) and `failed` when
+    /// a path is missing from an `ok` output or a reference is
+    /// malformed. Latency 0: the step never ran.
+    fn dispatch_ready(
+        queue: &Arc<(
+            Mutex<VecDeque<Option<(usize, Value, Vec<String>)>>>,
+            Condvar,
+        )>,
+        plan: &Plan,
+        outputs: &HashMap<String, Value>,
+        ready: &[usize],
+        local: &mut VecDeque<(usize, StepOutcome)>,
+    ) {
+        let mut to_queue: Vec<(usize, Value, Vec<String>)> = Vec::new();
+        for &i in ready {
+            match resolve_references(&plan.steps[i].args, outputs) {
+                Ok((args, resolved_from)) => to_queue.push((i, args, resolved_from)),
+                Err(e) => {
+                    let status = match e {
+                        ResolveError::MissingOutput(_) => StepStatus::SkippedDependency,
+                        _ => StepStatus::Failed,
+                    };
+                    local.push_back((
+                        i,
+                        Self::outcome(
+                            i,
+                            &plan.steps[i],
+                            status,
+                            0.0,
+                            None,
+                            Some(e.to_string()),
+                            Vec::new(),
+                            args_hash(&plan.steps[i].args),
+                        ),
+                    ));
+                }
+            }
+        }
+        if !to_queue.is_empty() {
+            let (lock, cvar) = &**queue;
+            let mut guard = lock.lock().unwrap();
+            for item in to_queue {
+                guard.push_back(Some(item));
+            }
+            cvar.notify_all();
+        }
     }
 
     /// Run one parallel batch on a bounded worker pool. The batch
@@ -454,7 +562,8 @@ impl Runtime {
                         break;
                     }
                     let i = batch[k];
-                    let outcome = self.run_step_guarded(i, &plan.steps[i]);
+                    let outcome =
+                        self.run_step_guarded(i, &plan.steps[i], &plan.steps[i].args, Vec::new());
                     if tx.send((i, outcome)).is_err() {
                         break;
                     }
@@ -480,6 +589,8 @@ impl Runtime {
                     0.0,
                     None,
                     Some("step thread ended without a result".to_string()),
+                    Vec::new(),
+                    args_hash(&plan.steps[i].args),
                 ));
             }
         }
@@ -492,6 +603,8 @@ impl Runtime {
         latency_ms: f64,
         result: Option<Value>,
         detail: Option<String>,
+        resolved_from: Vec<String>,
+        args_hash: String,
     ) -> StepOutcome {
         StepOutcome {
             step,
@@ -500,6 +613,8 @@ impl Runtime {
             status,
             latency_ms,
             depends_on: call.depends_on.clone(),
+            resolved_from,
+            args_hash,
             result,
             detail,
         }
@@ -516,20 +631,30 @@ impl Runtime {
                 .get(&call.tool)
                 .map(|t| t.spec().permission.as_str().to_string())
                 .unwrap_or_else(|| "unknown".to_string()),
-            args_hash: args_hash(&call.args),
+            args_hash: outcome.args_hash.clone(),
             status: outcome.status.as_str().to_string(),
             latency_ms: outcome.latency_ms,
             depends_on: call.depends_on.clone(),
+            resolved_from: outcome.resolved_from.clone(),
             detail: outcome.detail.clone(),
         }
     }
 
     /// Run one step, converting a tool panic into a failed outcome so
     /// a panicking tool cannot abort its batch-mates or the plan.
-    fn run_step_guarded(&self, step: usize, call: &ToolCall) -> StepOutcome {
+    /// `args` are the concrete args after reference substitution
+    /// (the plan's own args when the step references nothing), and
+    /// `resolved_from` names the steps that fed them.
+    fn run_step_guarded(
+        &self,
+        step: usize,
+        call: &ToolCall,
+        args: &Value,
+        resolved_from: Vec<String>,
+    ) -> StepOutcome {
         let started = Instant::now();
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_step(step, call)
+            self.run_step(step, call, args, &resolved_from)
         })) {
             Ok(outcome) => outcome,
             Err(_) => Self::outcome(
@@ -539,12 +664,21 @@ impl Runtime {
                 started.elapsed().as_secs_f64() * 1000.0,
                 None,
                 Some(format!("tool '{}' panicked", call.tool)),
+                resolved_from,
+                args_hash(args),
             ),
         }
     }
 
-    fn run_step(&self, step: usize, call: &ToolCall) -> StepOutcome {
+    fn run_step(
+        &self,
+        step: usize,
+        call: &ToolCall,
+        args: &Value,
+        resolved_from: &[String],
+    ) -> StepOutcome {
         let started = Instant::now();
+        let resolved_hash = args_hash(args);
         let done = |status: StepStatus, result: Option<Value>, detail: Option<String>| {
             Self::outcome(
                 step,
@@ -553,6 +687,8 @@ impl Runtime {
                 started.elapsed().as_secs_f64() * 1000.0,
                 result,
                 detail,
+                resolved_from.to_vec(),
+                resolved_hash.clone(),
             )
         };
 
@@ -578,7 +714,7 @@ impl Runtime {
                 )),
             );
         }
-        match tool.run(&call.args, &self.sandbox, &self.policy, call.timeout_ms) {
+        match tool.run(args, &self.sandbox, &self.policy, call.timeout_ms) {
             Ok(value) => done(StepStatus::Ok, Some(value), None),
             Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m)),
             Err(e @ ToolError::Timeout(_)) => {

@@ -2,7 +2,7 @@
 
 Anvil: a fast, safe agent runtime in Rust.
 
-Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Or steps can declare `depends_on` ids: each step then runs once its dependencies complete ok, independent ready steps run in parallel on the same pool, and dependents of a step that did not complete ok are skipped with the reason traced. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
+Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Or steps can declare `depends_on` ids: each step then runs once its dependencies complete ok, independent ready steps run in parallel on the same pool, and dependents of a step that did not complete ok are skipped with the reason traced. A step's args can reference the output of an earlier step it directly depends on, so a search step can hand its top hit's path to a read step and the read can hand its content to a write, all in one plan. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary.
 
 ## Why Rust for an agent runtime
 
@@ -21,13 +21,14 @@ plan.json ──► Runtime ──► Policy gate ──► Tool ──► Sandb
                         anvil report
 ```
 
-- `src/plan.rs` — plan parsing and validation with clear errors, including per-step `timeout_ms`, parallel `group` names, and step `id`/`depends_on` dependency edges (unknown ids, duplicate ids, and cycles are rejected at load, the cycle named in order), plus the batch partitioning the runtime executes for plans without dependencies.
+- `src/plan.rs` — plan parsing and validation with clear errors, including per-step `timeout_ms`, parallel `group` names, step `id`/`depends_on` dependency edges (unknown ids, duplicate ids, and cycles are rejected at load, the cycle named in order), and output references in args (unknown, self, forward, dependency-less, and malformed references are rejected at load), plus the batch partitioning the runtime executes for plans without dependencies.
+- `src/refs.rs` — step result passing: the two reference spellings (typed `{"$from_step": "<id>", "path": "..."}` objects and `{{steps.<id>.output...}}` string templates), reference collection for plan validation, and substitution from completed steps' outputs at dispatch.
 - `src/policy.rs` — permission levels (ReadOnly, Write, Exec) and the approval policy. ReadOnly always runs. Write and Exec run only when the tool is allow-listed. The policy also carries the resource limits: command timeout, output cap, and `max_workers`, the width of the parallel worker pool.
 - `src/sandbox.rs` — workspace confinement. `..` components, absolute escapes, and symlink escapes are rejected.
 - `src/tools.rs` — the tool trait, argument specs, the registry, and the built-in tools: `read_file`, `write_file`, `list_dir`, `search_text`, `run_command` (timeout with kill, capped output).
-- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); dependency plans run on a coordinator plus the same bounded pool, dispatching each step when its dependencies have all completed ok and skipping dependents of a step that did not. Denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates, their independent branches, or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
-- `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency, plus step `id` and `depends_on` on dependency-scheduled steps so a scorer can reconstruct the graph. The shape mirrors what an agentbench-style scorer consumes.
-- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials and dependency skips with reasons.
+- `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); dependency plans run on a coordinator plus the same bounded pool, dispatching each step when its dependencies have all completed ok and skipping dependents of a step that did not; dispatch is also where output references are substituted from the completed outputs, so workers only ever see concrete args. Denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates, their independent branches, or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
+- `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency, plus step `id` and `depends_on` on dependency-scheduled steps so a scorer can reconstruct the graph, and `resolved_from` naming the steps whose outputs were substituted into a step's args (the args hash then covers the resolved args the tool saw). The shape mirrors what an agentbench-style scorer consumes.
+- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials and dependency skips with reasons, and the steps fed by earlier outputs.
 
 Dependencies: `serde` and `serde_json` only. No async runtime; std threads and channels where needed.
 
@@ -125,9 +126,43 @@ Semantics, stated exactly:
 - **Trace carries the graph.** Trace records for steps with an `id` or `depends_on` include both fields, so a scorer can reconstruct the DAG and check that every step ran only after its dependencies completed ok, or was skipped naming the one that did not. Steps without them omit the fields, so traces of older plans keep their exact shape. The trace file and run summary stay ordered by step index; `--stream` prints in completion order, with a skip printed when the skip is decided. `anvil report` gains a skipped-steps section when the trace contains any.
 - **Latency accounting.** A step's `latency_ms` measures its execution once a worker picks it up, not its wait for dependencies or a free worker. The run total is wall clock and includes both waits.
 
-What dependency scheduling does not do, stated plainly: the graph is static, fixed by the plan file. Steps cannot spawn new steps, add edges, or pass results to dependents except through the workspace (a dependent reads what its dependency wrote). There are no priorities, no retries, and no "run even if a dependency failed" edge type — every edge requires ok. Two independent steps writing the same path still race, last writer wins, exactly as in a parallel group; order same-path writes with a dependency edge. A hung step holds its worker as before, and now also holds every dependent behind it until it ends or times out.
+What dependency scheduling does not do, stated plainly: the graph is static, fixed by the plan file. Steps cannot spawn new steps or add edges; passing results to dependents is the next section's job, and it rides on these edges. There are no priorities, no retries, and no "run even if a dependency failed" edge type — every edge requires ok. Two independent steps writing the same path still race, last writer wins, exactly as in a parallel group; order same-path writes with a dependency edge. A hung step holds its worker as before, and now also holds every dependent behind it until it ends or times out.
 
 `examples/deps-plan.json` is the runnable diamond above.
+
+### Step result passing
+
+A step's args may reference the output of an earlier step, so values flow through the plan instead of only through the workspace. One design, two spellings of the same reference. The object form takes a typed value — here the read step's path is the search step's top hit, extracted by path — and the template form embeds a value in a string:
+
+```json
+{"name": "refs-demo", "steps": [
+  {"id": "write-input", "tool": "write_file",
+   "args": {"path": "notes/input.txt",
+            "content": "anvil passes results between steps\n"}},
+  {"id": "search-input", "tool": "search_text",
+   "args": {"path": "notes", "query": "anvil"}, "depends_on": ["write-input"]},
+  {"id": "read-hit", "tool": "read_file",
+   "args": {"path": {"$from_step": "search-input", "path": "matches.0.path"}},
+   "depends_on": ["search-input"]},
+  {"id": "write-summary", "tool": "write_file",
+   "args": {"path": "notes/summary.txt",
+            "content": "matches: {{steps.search-input.output.total_matches}}\n{{steps.read-hit.output.content}}"},
+   "depends_on": ["search-input", "read-hit"]}
+]}
+```
+
+Semantics, stated exactly:
+
+- **Object form keeps the type.** An argument value that is exactly `{"$from_step": "<id>"}` is replaced by that step's whole output JSON value; adding `"path": "matches.0.path"` extracts a field first (dot-separated segments; a numeric segment indexes an array, any other segment is an object key). The extracted value keeps its JSON type: a string stays a string, a number stays a number, an object or array is substituted as-is. A reference object may sit anywhere a value may sit, nested in objects and arrays. `$from_step` is a reserved key: any object carrying it is read as a reference, and only `path` may accompany it.
+- **Template form builds a string.** `{{steps.<id>.output.<path>}}` inside a string inserts the referenced value: a string raw, any other JSON value as compact JSON (a number plainly, an object or array without spaces). `{{steps.<id>.output}}` with no path inserts the whole output the same way, which is the whole-output-as-string form. A template always produces a string, even when it is the entire argument value; use the object form when the type must survive. There is no escape for a literal `{{`: it always starts a template, and a malformed or unclosed template is a plan error.
+- **Direct dependency, earlier in the file.** A step may reference only a step listed in its own `depends_on` — a direct edge, not merely a transitive one — and that step must appear earlier in the plan file, even though a bare `depends_on` may point at a later step. Unknown ids, self-references, forward references, references without the edge, and malformed references are all plan errors at load time, each naming the step and the id. The direct edge is what guarantees the referenced step completed `ok` before the referencing step is dispatched, and makes the trace name the step that actually fed it.
+- **Substitution at dispatch, never a placeholder.** When a step becomes ready, the coordinator substitutes its references from the completed `ok` outputs and hands the worker concrete args. If a referenced step ended denied, failed, timed out, unknown, or skipped, the referencing step is skipped through the ordinary dependency rule, with the reason traced, and never runs. If the referenced step completed `ok` but the path does not exist in its output (for example `matches.0.path` after a search with no matches), the step is recorded `failed` naming the path and the step, latency 0, without running, and its dependents skip as for any non-ok step.
+- **Policy and sandbox unchanged.** Substitution happens before the policy gate and the tool, so a substituted value passes exactly the checks a literal would: a referencing `write_file` step is still denied when write is not allow-listed, and a referenced path of `../outside.txt` is still denied by the sandbox. Result passing moves data; it grants no authority.
+- **Trace names the feed, not the data.** A step whose args were built from earlier outputs carries `resolved_from` in its trace record (and in the run summary), the feeding step ids deduplicated in first-use order, without dumping the outputs themselves into the trace. Its `args_hash` is the hash of the resolved args the tool actually saw. Steps that ran on literal args, and steps that never ran, omit the field, so older traces keep their exact shape. `anvil report` gains a steps-fed-by-earlier-outputs section when the trace contains any.
+
+What result passing does not do, stated plainly: outputs are held in memory for the whole run, because any later step may reference any earlier dependency, and each substituted value is cloned into the referencing step's args, so a large output referenced by many steps is copied many times. There are no streaming references: a step consumes a completed output whole, never a partial or in-progress one. The path syntax is field and index segments only — no wildcards, filters, or expressions — and there is no default value for a missing path; missing means the step fails without running. References cannot appear in group/barrier plans, because the required `depends_on` edge switches the plan to dependency scheduling.
+
+`examples/refs-plan.json` is the runnable demo above.
 
 ## Quickstart
 
@@ -163,6 +198,16 @@ mkdir -p /tmp/anvil-deps
   --policy examples/policy.json \
   --trace /tmp/anvil-deps/trace.jsonl \
   --stream
+
+# run the result-passing demo (search -> read top hit -> write summary,
+# values passed between steps by reference)
+mkdir -p /tmp/anvil-refs
+./target/release/anvil run examples/refs-plan.json \
+  --workspace /tmp/anvil-refs \
+  --policy examples/policy.json \
+  --trace /tmp/anvil-refs/trace.jsonl \
+  --stream
+cat /tmp/anvil-refs/notes/summary.txt
 ```
 
 Demo output from an actual run (exit code 1, because the plan contains a deliberate timeout):
@@ -270,6 +315,27 @@ diamond DAG pool=8                     221.10 ms   speedup 7.44x
 
 The rows are stable: chain ranged 1643.31–1644.73 ms, diamond pool=4 ranged 421.16–424.08 ms (speedup 3.88x–3.90x), flat group ranged 408.90–409.97 ms (speedup 4.01x–4.02x), diamond pool=8 ranged 218.90–222.07 ms (speedup 7.41x–7.51x). Read the pool=4 pair honestly: the diamond lands about 12 ms behind the flat group, and that gap is the two extra `true` command spawns (root and join, roughly 6 ms each on this VM) that the flat form does not run, not scheduler overhead worth measuring at this scale. What the DAG buys over the flat group is not speed on this shape — it is the ordering guarantee: the join cannot start before all eight branches finish ok, and if a branch fails the join is skipped with the reason traced, neither of which a flat group can express. Pool width still governs the wall clock exactly as the waves arithmetic predicts: eight 200 ms sleeps are two waves at pool=4 (about 420 ms) and one wave at pool=8 (about 220 ms), against eight sequential sleeps in the chain (about 1644 ms).
 
+Result passing on a three-stage pipeline — `search_text` over 50 files, `read_file` on the top hit, `write_file` of a summary embedding the count and the content — three ways: one plan with output references, the same dependency plan with literal args (for a caller who already knows the values), and three separate plans with the caller copying each value into the next plan by hand, which is what result passing replaces. Plan parsing is included both ways (one parse against three). Each figure is the median of three bench runs, each run itself the median of 101 interleaved executions; ranges across the three bench runs below:
+
+```
+result passing, 3-stage pipeline search -> read top hit -> write summary, median of 101 runs, full runtime path
+one plan with output references       1.049 ms   range 1.021-1.081 ms
+one plan, literal args, same DAG      1.022 ms   range 1.012-1.069 ms
+three plans, values copied by hand    0.781 ms   range 0.775-0.799 ms
+```
+
+Read that honestly: on this tiny pipeline the one-plan forms are about 0.27 ms slower than copying values between three sequential plans, and the literal-args row shows why — the cost is the dependency scheduler (coordinator plus worker-pool threads spawned per run), not the substitution, which lands within about 0.03 ms of the literal plan with overlapping ranges. Result passing is not a speed feature at this scale; it buys one plan that carries its own data flow, with skip semantics and a trace that names what fed each step, instead of caller glue that re-derives those guarantees by hand. The scheduler cost is fixed per run, so it amortizes as stages do real work; against model latency it is noise either way.
+
+The substitution itself, isolated: a chain of 200 `list_dir` steps, each depending on the previous, taking its path argument by reference to the previous step's output against the same chain with the literal value. Scheduling, tools, and workspace are identical, so the difference is the substitution work over 199 references. Each figure is the median of three bench runs, each run itself the median of 51 interleaved executions:
+
+```
+substitution overhead, 200-step list_dir chain, median of 51 runs, full runtime path
+literal args           7.607 ms   range 7.444-7.690 ms
+reference args         7.874 ms   range 7.753-8.041 ms   overhead +1.34 to +1.76 us per reference
+```
+
+About a microsecond and a half per reference on this shared VM — walking the args, extracting the field, and cloning the value into place — against roughly 38 microseconds of scheduler and tool work per step in the same chain. Substitution is not where the time goes; a plan would need thousands of references to large outputs before it showed up next to the tools themselves, and then the cloning of the values, not the reference mechanics, would be the cost to watch.
+
 Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the runtime overhead sits in microseconds, far below model latency.
 
 ## Safety model
@@ -279,11 +345,12 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 3. **Command limits.** `run_command` runs with a hard timeout (the child is killed) and capped stdout/stderr. The policy sets the ceiling; a step's `timeout_ms` can only tighten it.
 4. **Trace everything.** Every step lands in the JSONL trace with its status and latency, including denials and timeouts. `anvil report` makes that audit readable.
 5. **Parallelism changes timing, not authority.** A group only overlaps execution. Every step in a batch passes the same policy gate, sandbox, timeout, and trace as a sequential step, and the trace stays in step order so the audit reads the same either way. The worker pool is an operator-set concurrency cap (`max_workers` in the policy): a plan can request a group, but it cannot widen the pool it runs on.
-6. **Dependencies only ever narrow what runs.** A `depends_on` edge can delay a step until its dependencies complete ok, or skip it entirely when one does not; it can never make a denied step run, widen the pool, or reorder a step ahead of its dependencies. Unknown ids, duplicate ids, and cycles are rejected before anything executes, and every skip is traced with the dependency that caused it.
+6. **Result passing moves data, not authority.** A substituted value passes the same policy gate, sandbox, and tool validation as a literal: a referenced `../outside.txt` path is denied by the sandbox, and a referencing write step is denied when write is not allow-listed. A reference is only ever to an earlier step the referencing step directly depends on, validated at load, and a referenced step that did not complete ok skips the referencing step rather than letting it run on a placeholder.
+7. **Dependencies only ever narrow what runs.** A `depends_on` edge can delay a step until its dependencies complete ok, or skip it entirely when one does not; it can never make a denied step run, widen the pool, or reorder a step ahead of its dependencies. Unknown ids, duplicate ids, and cycles are rejected before anything executes, and every skip is traced with the dependency that caused it.
 
 ## Tests
 
-`cargo test` — 50 tests, all passing:
+`cargo test` — 62 tests, all passing:
 
 - permission denial (a denied write creates no file)
 - allowed write then read round-trip
@@ -305,6 +372,8 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - bounded worker pool: an in-process probe tool records peak concurrency inside a 12-step batch and proves it never exceeds the cap of 3 (and does overlap); a pool of 1 matches sequential execution in stream order, statuses, and wall-clock timing; outcomes and trace stay index-ordered under a pool narrower than the batch while the stream follows completion order; a panicking and a failing step inside a pooled batch are recorded and the steps queued behind them still run; `max_workers: 0` is rejected at policy load, at runtime start, and by the CLI; the default width is 4
 - dependency scheduling: a diamond runs root first and join last with branches between, outcomes and trace index-ordered and carrying `id`/`depends_on`; a chain listed in reverse file order still executes in dependency order and the last step observes the earlier writes; two-step, three-step, and self cycles are rejected naming the loop; unknown, duplicate, repeated, and blank ids are rejected; a failed dependency skips its dependents transitively without running them (their writes never happen), each skip naming the dependency and its status in the outcome and the trace, counted separately from failures; an independent branch completes while another fails, and a join over both is skipped; denied and timed-out dependencies skip their dependents the same way; a probe tool proves the pool cap of 3 holds across twelve simultaneously-ready children and that they overlap; four independent sleeps between root and join overlap in wall clock; a plan without `depends_on` behaves exactly as before (group, barrier, failure isolation, trace lines with no `id`/`depends_on` fields) and the shipped examples still parse; mixing `group` and `depends_on` is rejected; the CLI runs the deps example clean
 
+- result passing: a write-read-write chain passes content by reference with `resolved_from` traced, no output dumped into the trace, and the args hash covering the resolved args; a search-read-write pipeline reads the top hit by referenced `matches.0.path` and writes a summary embedding count, path, and content by template, repeated references named once; a diamond join references both branches; the object form preserves JSON types (number, boolean, object, array, nested field, whole output, references nested in arrays and objects) while the template form stringifies non-strings as compact JSON, inserts the whole output without a path, and always produces a string; a failed or denied referenced step skips the referencing step without running it, traced with the reason; a path missing from an ok output fails the step without running it and skips its dependents; unknown, self, forward, dependency-less, and transitive-only references are rejected at load naming the step and id, as are malformed reference objects and templates; a substituted traversal path is still denied by the sandbox for both read and write; the policy gate still denies a referencing write step; the CLI runs the refs example clean and the report names the fed steps
+
 ## Limits, stated honestly
 
 - The plan is a static list. There is no model in the loop yet; a model adapter that produces the next step from the previous result is the next increment.
@@ -315,7 +384,8 @@ Run it yourself: `cargo run --release --bin bench`. Numbers vary by machine; the
 - Trace args are hashed, not stored, by design. Debugging a run means re-running with the plan in hand.
 - Parallel batches and independent dependency branches have no write coordination: two `write_file` steps that can run at the same time writing the same path race, and the last writer wins with no error. Keep same-path writes in different batches separated by a barrier, or order them with a `depends_on` edge. CPU-bound tools running concurrently contend for cores, so their speedup is bounded by the machine, as the benchmark row shows.
 - The worker pool bounds threads, not memory or time. Queued steps' arguments are already in memory with the plan; each running step can hold up to its output cap. A hung step keeps its worker until it ends — `run_command` steps are cut off by their timeout, but file tools run to completion, so a stuck file tool can hold a worker indefinitely and stall the steps queued behind it, and in a dependency plan every dependent behind it as well. Workers are spawned per batch (or per dependency run) rather than kept alive, and dispatch is plain step-index order with no priorities.
-- The dependency graph is static. It is fixed by the plan file: no dynamic spawning, no edges added at run time, no result passing between steps except through the workspace, no retries, and no edge type that runs a dependent after a failed dependency. Groups and `depends_on` cannot be mixed in one plan. Skip is final for the run; re-running the plan is the retry.
+- The dependency graph is static. It is fixed by the plan file: no dynamic spawning, no edges added at run time, no retries, and no edge type that runs a dependent after a failed dependency. Groups and `depends_on` cannot be mixed in one plan. Skip is final for the run; re-running the plan is the retry.
+- Result passing holds every completed step's output in memory for the whole run and clones each substituted value into the referencing step's args, so large outputs referenced by many steps cost memory and copies. References consume completed outputs whole; there is no streaming or partial-output reference, no wildcard or filter in paths, no default for a missing path (the step fails without running), and no escape for a literal `{{` in a string argument. A reference requires a direct `depends_on` edge to an earlier step, so group/barrier plans cannot use references at all.
 
 ## Roadmap
 

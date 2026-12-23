@@ -9,11 +9,18 @@
 //! declare `depends_on` ids, a dependency scheduler runs each step once
 //! its dependencies complete ok, independent ready steps in parallel on
 //! the same pool, and dependents of a step that did not complete ok are
-//! skipped with the reason traced. Every step is traced to JSONL, in step
-//! order, with an optional live stream in completion order.
+//! skipped with the reason traced. A step's args may reference the
+//! output of an earlier step it directly depends on
+//! (`{"$from_step": "<id>", "path": "..."}` for a typed value, or a
+//! `{{steps.<id>.output...}}` template embedded in a string);
+//! substitution happens at dispatch from completed `ok` outputs, and
+//! the trace names the steps that fed each step. Every step is
+//! traced to JSONL, in step order, with an optional live stream in
+//! completion order.
 
 pub mod plan;
 pub mod policy;
+pub mod refs;
 pub mod report;
 pub mod runtime;
 pub mod sandbox;

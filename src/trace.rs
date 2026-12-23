@@ -10,9 +10,13 @@ use std::path::Path;
 /// Steps in a dependency-scheduled plan also carry their `id` and
 /// `depends_on` list, so a scorer can reconstruct the dependency
 /// graph and check that every step ran only after its dependencies
-/// completed ok (or was skipped naming the one that did not). Both
+/// completed ok (or was skipped naming the one that did not). A
+/// step whose args were built from earlier steps' outputs also
+/// carries `resolved_from`, the ids that fed it, without dumping
+/// the outputs themselves into the trace; its `args_hash` is the
+/// hash of the resolved args the tool actually saw. All three
 /// fields are omitted when absent, so traces of plans without
-/// dependencies keep their earlier shape exactly.
+/// dependencies or references keep their earlier shape exactly.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceRecord {
     pub run_id: String,
@@ -26,6 +30,8 @@ pub struct TraceRecord {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved_from: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

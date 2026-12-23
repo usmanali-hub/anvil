@@ -1,3 +1,4 @@
+use crate::refs::{collect_references, contains_reference};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -51,6 +52,15 @@ pub struct ToolCall {
     /// implies execution order, only the dependency edges do. A plan
     /// with no `depends_on` anywhere keeps the older group/barrier
     /// scheduling exactly.
+    ///
+    /// `depends_on` is also what licenses result passing: a step's
+    /// args may reference an earlier step's output (the
+    /// `{"$from_step": "<id>", "path": "..."}` object form or a
+    /// `{{steps.<id>.output...}}` template, see `refs.rs`) only
+    /// when that step is listed here, as a direct dependency, and
+    /// appears earlier in the file. References without that edge,
+    /// to unknown, self, or later steps, and malformed references
+    /// are all plan errors at load.
     #[serde(default)]
     pub depends_on: Vec<String>,
 }
@@ -79,6 +89,11 @@ pub enum PlanError {
     UnknownDependency(usize, String),
     DependencyCycle(Vec<String>),
     MixedScheduling(usize),
+    InvalidOutputRef(usize, String),
+    UnknownOutputRef(usize, String),
+    SelfOutputRef(usize, String),
+    ForwardOutputRef(usize, String),
+    OutputRefWithoutDependency(usize, String),
 }
 
 impl fmt::Display for PlanError {
@@ -118,6 +133,29 @@ impl fmt::Display for PlanError {
                 f,
                 "step {i} carries a group name, but this plan uses depends_on; \
                  groups and depends_on cannot be mixed in one plan"
+            ),
+            PlanError::InvalidOutputRef(i, m) => {
+                write!(f, "step {i} has a malformed output reference: {m}")
+            }
+            PlanError::UnknownOutputRef(i, id) => write!(
+                f,
+                "step {i} references the output of unknown step id '{id}'; \
+                 no step carries that id"
+            ),
+            PlanError::SelfOutputRef(i, id) => write!(
+                f,
+                "step {i} references its own output ('{id}'); a step can only \
+                 reference an earlier step it depends on"
+            ),
+            PlanError::ForwardOutputRef(i, id) => write!(
+                f,
+                "step {i} references the output of step '{id}', which appears \
+                 later in the plan; move '{id}' above step {i}"
+            ),
+            PlanError::OutputRefWithoutDependency(i, id) => write!(
+                f,
+                "step {i} references the output of step '{id}' but does not list \
+                 '{id}' in depends_on; add it so '{id}' completes ok first"
             ),
         }
     }
@@ -185,6 +223,37 @@ impl Plan {
                 seen.push(dep.as_str());
                 if !id_index.contains_key(dep.as_str()) {
                     return Err(PlanError::UnknownDependency(i, dep.clone()));
+                }
+            }
+        }
+        // Output references: a step may only consume the output of
+        // a step it directly depends on, listed earlier in the
+        // file. The direct edge is what guarantees the referenced
+        // step completed ok before this step is dispatched (or
+        // this step is skipped); a transitive dependency is not
+        // enough, because the skip reason and the trace should
+        // name the step that actually fed this one. Earlier in
+        // the file is required on top of the edge, even though a
+        // bare depends_on may point at a later step, so a plan
+        // reads top to bottom as data flow.
+        let known_ids: Vec<&str> = id_index.keys().copied().collect();
+        for (i, step) in self.steps.iter().enumerate() {
+            let references = collect_references(&step.args, &known_ids)
+                .map_err(|m| PlanError::InvalidOutputRef(i, m))?;
+            for reference in references {
+                let id = &reference.step_id;
+                match id_index.get(id.as_str()) {
+                    None => return Err(PlanError::UnknownOutputRef(i, id.clone())),
+                    Some(&target) if target == i => {
+                        return Err(PlanError::SelfOutputRef(i, id.clone()))
+                    }
+                    Some(&target) if target > i => {
+                        return Err(PlanError::ForwardOutputRef(i, id.clone()))
+                    }
+                    Some(_) if !step.depends_on.iter().any(|dep| dep == id) => {
+                        return Err(PlanError::OutputRefWithoutDependency(i, id.clone()))
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -266,6 +335,16 @@ impl Plan {
     /// keeps the group/barrier scheduling exactly as before.
     pub fn has_dependencies(&self) -> bool {
         self.steps.iter().any(|s| !s.depends_on.is_empty())
+    }
+
+    /// True when any step's args contain an output reference. A
+    /// validated plan with references always has dependencies too
+    /// (each reference requires a direct edge); the runtime checks
+    /// this as well so a plan built programmatically, skipping
+    /// validation, still goes through the dependency scheduler
+    /// and its resolution step instead of running a placeholder.
+    pub fn has_references(&self) -> bool {
+        self.steps.iter().any(|s| contains_reference(&s.args))
     }
 
     /// Dependency edges resolved to step indices: entry `i` lists the
