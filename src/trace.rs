@@ -4,6 +4,29 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
+/// One attempt of a step that was retried: its 1-based attempt
+/// number, the outcome status of that attempt, how long the
+/// attempt itself ran, and the backoff delay slept after it
+/// before the next attempt (omitted on the final attempt, and
+/// when the delay was 0). The final attempt's status is the
+/// step's status; the earlier ones are the failures that were
+/// retried. Detail carries the attempt's failure reason, never
+/// the tool's output.
+#[derive(Debug, Clone, Serialize)]
+pub struct AttemptRecord {
+    pub attempt: u32,
+    pub status: String,
+    pub latency_ms: f64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub backoff_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
 /// One trace line per executed step. The shape mirrors what an
 /// agentbench-style scorer consumes: step, tool, args hash, status, latency.
 ///
@@ -14,9 +37,14 @@ use std::path::Path;
 /// step whose args were built from earlier steps' outputs also
 /// carries `resolved_from`, the ids that fed it, without dumping
 /// the outputs themselves into the trace; its `args_hash` is the
-/// hash of the resolved args the tool actually saw. All three
-/// fields are omitted when absent, so traces of plans without
-/// dependencies or references keep their earlier shape exactly.
+/// hash of the resolved args the tool actually saw. A step that
+/// took more than one attempt carries `attempts`, one record per
+/// attempt with its number and outcome, so every attempt is in
+/// the trace while the line itself stays the step's final
+/// outcome; its `latency_ms` then covers all attempts and the
+/// backoff slept between them. All of these fields are omitted
+/// when absent, so traces of plans without dependencies,
+/// references, or retries keep their earlier shape exactly.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceRecord {
     pub run_id: String,
@@ -32,6 +60,8 @@ pub struct TraceRecord {
     pub depends_on: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resolved_from: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<AttemptRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

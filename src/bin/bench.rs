@@ -37,6 +37,13 @@
 //!    steps taking their path argument by reference, against the
 //!    same chain with literal args. Median and range over repeated
 //!    runs, the two sides interleaved so machine drift hits both.
+//! 7. Retries: the machinery's overhead when nothing fails (1000
+//!    sequential list_dir steps succeeding on the first attempt,
+//!    with `max_retries` configured against the same plan without
+//!    it), and a flaky command that fails twice then succeeds,
+//!    recovered by retries against the same step with no retries
+//!    configured, which simply fails. Median and range over
+//!    interleaved runs.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -392,6 +399,36 @@ fn median_range(mut values: Vec<f64>) -> (f64, f64, f64) {
     (values[values.len() / 2], values[0], values[values.len() - 1])
 }
 
+/// Process CPU time in milliseconds (CLOCK_PROCESS_CPUTIME_ID).
+/// On a shared VM, wall clock for a short CPU-bound section is
+/// mostly neighbour load: the same plan measured minutes apart
+/// swings by an order of magnitude. CPU time measures the work
+/// this process actually did, excluding time spent waiting for
+/// a core, so it stays comparable under contention. It also
+/// excludes sleeping, which is why only the retry-overhead
+/// section (no backoff on the success path) uses it; the flaky
+/// recovery section is wall clock, backoff included.
+fn cpu_now_ms() -> f64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clock_id: i32, ts: *mut Timespec) -> i32;
+    }
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_PROCESS_CPUTIME_ID is 2 on Linux.
+    let rc = unsafe { clock_gettime(2, &mut ts) };
+    if rc != 0 {
+        return 0.0;
+    }
+    ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1_000_000.0
+}
+
 fn bench_refs() {
     // Pipeline workspace: fifty small files under notes/, one of
     // them carrying the needle the search stage looks for.
@@ -560,19 +597,161 @@ fn bench_refs() {
     );
 }
 
-fn main() {
-    let n = 1000;
-    println!("anvil tool-call overhead, {n} calls each, full runtime path");
-    for (tool, args) in [
-        ("read_file", r#"{"path":"bench.txt"}"#),
-        ("list_dir", r#"{"path":"."}"#),
-    ] {
-        let (mean, p50, p95) = bench_tool(tool, args, n);
-        println!("{tool:<12} mean {mean:>8.2} us   p50 {p50:>8.2} us   p95 {p95:>8.2} us");
+fn bench_retries() {
+    let ws = std::env::temp_dir().join("anvil-bench-retries-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+
+    // Overhead when nothing fails: 1000 sequential list_dir steps
+    // succeeding on the first attempt, one plan with retries
+    // configured on every step, one without. Plans are built
+    // once, so parsing is excluded both ways; the difference is
+    // the retry machinery (config resolution, attempt records)
+    // on the success path.
+    let steps = 1000;
+    let build_plan = |with_retries: bool| {
+        let step = if with_retries {
+            r#"{"tool":"list_dir","args":{"path":"."},"max_retries":3,"retry_backoff_ms":100}"#
+        } else {
+            r#"{"tool":"list_dir","args":{"path":"."}}"#
+        };
+        Plan::from_str(&format!(
+            "{{\"name\":\"bench-retries-overhead\",\"steps\":[{}]}}",
+            vec![step; steps].join(",")
+        ))
+        .unwrap()
+    };
+    let plain_plan = build_plan(false);
+    let retry_plan = build_plan(true);
+    let runs = 21;
+    let mut plain_ms = Vec::with_capacity(runs);
+    let mut retry_ms = Vec::with_capacity(runs);
+    let mut plain_cpu_ms = Vec::with_capacity(runs);
+    let mut retry_cpu_ms = Vec::with_capacity(runs);
+    for i in 0..runs {
+        let plans: [&Plan; 2] = if i % 2 == 0 {
+            [&plain_plan, &retry_plan]
+        } else {
+            [&retry_plan, &plain_plan]
+        };
+        let mut times = [0.0; 2];
+        let mut cpu_times = [0.0; 2];
+        for (slot, plan) in plans.iter().enumerate() {
+            let started = Instant::now();
+            let cpu_started = cpu_now_ms();
+            let summary = runtime.run(plan, None);
+            cpu_times[slot] = cpu_now_ms() - cpu_started;
+            times[slot] = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(summary.steps_ok, steps, "retries overhead bench step failed");
+            assert_eq!(summary.steps_retried, 0, "no step should have retried");
+        }
+        if i % 2 == 0 {
+            plain_ms.push(times[0]);
+            retry_ms.push(times[1]);
+            plain_cpu_ms.push(cpu_times[0]);
+            retry_cpu_ms.push(cpu_times[1]);
+        } else {
+            retry_ms.push(times[0]);
+            plain_ms.push(times[1]);
+            retry_cpu_ms.push(cpu_times[0]);
+            plain_cpu_ms.push(cpu_times[1]);
+        }
     }
-    bench_search();
-    bench_parallel();
-    bench_pool();
-    bench_deps();
-    bench_refs();
+    let (plain_med, plain_lo, plain_hi) = median_range(plain_ms);
+    let (retry_med, retry_lo, retry_hi) = median_range(retry_ms);
+    let (plain_cpu, plain_cpu_lo, plain_cpu_hi) = median_range(plain_cpu_ms);
+    let (retry_cpu, retry_cpu_lo, retry_cpu_hi) = median_range(retry_cpu_ms);
+    println!("\nretry machinery overhead, {steps} sequential list_dir steps succeeding first try, median of {runs} runs, full runtime path");
+    println!("no retries configured   {plain_cpu:>8.3} ms CPU   range {plain_cpu_lo:.3}-{plain_cpu_hi:.3} ms   (wall median {plain_med:.3} ms, range {plain_lo:.3}-{plain_hi:.3} ms)");
+    println!(
+        "max_retries 3 per step  {retry_cpu:>8.3} ms CPU   range {retry_cpu_lo:.3}-{retry_cpu_hi:.3} ms   overhead {:+.2} us CPU per step   (wall median {retry_med:.3} ms, range {retry_lo:.3}-{retry_hi:.3} ms)",
+        (retry_cpu - plain_cpu) * 1000.0 / steps as f64
+    );
+
+    // Flaky recovery: a command that fails until its third run
+    // (counting in a workspace file). With retries it recovers
+    // on the third attempt after 10 + 20 ms of backoff; without
+    // retries the same step fails on the first attempt. The
+    // counter is reset before each timed run, outside the
+    // timing. The comparison is outcome against outcome, not
+    // speed against speed: the no-retry row is faster because
+    // it does less and fails.
+    let flaky = "n=$(cat counter.txt 2>/dev/null || echo 0); n=$((n+1));                  echo $n > counter.txt; [ $n -ge 3 ]";
+    let recover_plan = Plan::from_str(&format!(
+        r#"{{"name":"bench-retries-flaky","steps":[{{"tool":"run_command","args":{{"command":"{flaky}"}},"max_retries":3,"retry_backoff_ms":10}}]}}"#
+    ))
+    .unwrap();
+    let fail_plan = Plan::from_str(&format!(
+        r#"{{"name":"bench-retries-flaky","steps":[{{"tool":"run_command","args":{{"command":"{flaky}"}}}}]}}"#
+    ))
+    .unwrap();
+    let flaky_runs = 21;
+    let mut recover_ms = Vec::with_capacity(flaky_runs);
+    let mut fail_ms = Vec::with_capacity(flaky_runs);
+    for i in 0..flaky_runs {
+        let sides: [(&Plan, bool); 2] = if i % 2 == 0 {
+            [(&recover_plan, true), (&fail_plan, false)]
+        } else {
+            [(&fail_plan, false), (&recover_plan, true)]
+        };
+        for (plan, should_recover) in sides {
+            let _ = std::fs::remove_file(ws.join("counter.txt"));
+            let started = Instant::now();
+            let summary = runtime.run(plan, None);
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            if should_recover {
+                assert_eq!(summary.steps_ok, 1, "flaky step should recover");
+                assert_eq!(summary.outcomes[0].attempts.len(), 3);
+                recover_ms.push(elapsed);
+            } else {
+                assert_eq!(summary.steps_failed, 1, "flaky step without retries should fail");
+                assert_eq!(summary.outcomes[0].attempts.len(), 1);
+                fail_ms.push(elapsed);
+            }
+        }
+    }
+    let (rec_med, rec_lo, rec_hi) = median_range(recover_ms);
+    let (fail_med, fail_lo, fail_hi) = median_range(fail_ms);
+    println!("\nflaky step recovery, command fails twice then succeeds, median of {flaky_runs} runs, full runtime path");
+    println!("no retries (fails)      {fail_med:>8.3} ms   range {fail_lo:.3}-{fail_hi:.3} ms   1 attempt, step failed");
+    println!("max_retries 3, backoff 10 ms  {rec_med:>8.3} ms   range {rec_lo:.3}-{rec_hi:.3} ms   3 attempts, step ok");
+}
+
+fn main() {
+    // With no argument every section runs. A section name runs
+    // only that section, so one increment's numbers can be
+    // re-measured without re-running the sleep-heavy sections:
+    // `cargo run --release --bin bench -- retries`.
+    let only = std::env::args().nth(1);
+    let want = |section: &str| only.as_deref().map_or(true, |o| o == section);
+    if want("overhead") {
+        let n = 1000;
+        println!("anvil tool-call overhead, {n} calls each, full runtime path");
+        for (tool, args) in [
+            ("read_file", r#"{"path":"bench.txt"}"#),
+            ("list_dir", r#"{"path":"."}"#),
+        ] {
+            let (mean, p50, p95) = bench_tool(tool, args, n);
+            println!("{tool:<12} mean {mean:>8.2} us   p50 {p50:>8.2} us   p95 {p95:>8.2} us");
+        }
+    }
+    if want("search") {
+        bench_search();
+    }
+    if want("parallel") {
+        bench_parallel();
+    }
+    if want("pool") {
+        bench_pool();
+    }
+    if want("deps") {
+        bench_deps();
+    }
+    if want("refs") {
+        bench_refs();
+    }
+    if want("retries") {
+        bench_retries();
+    }
 }

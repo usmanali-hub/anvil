@@ -23,6 +23,14 @@ impl Permission {
 /// Default width of the parallel worker pool.
 pub const DEFAULT_MAX_WORKERS: usize = 4;
 
+/// Default cap on per-step retries: a step may declare
+/// `max_retries`, but never more extra attempts than this.
+pub const DEFAULT_MAX_RETRIES_CAP: u32 = 3;
+
+/// Default cap on any single retry backoff delay, in
+/// milliseconds.
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 5000;
+
 /// Approval policy. ReadOnly tools always run. Write and Exec tools run only
 /// when the tool name is on the allow list for that level.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +57,24 @@ pub struct Policy {
     /// plan must not be able to widen its own pool.
     #[serde(default = "default_max_workers")]
     pub max_workers: usize,
+    /// Hard cap on a step's declared `max_retries`: the effective
+    /// retry count is the smaller of the two, so a plan can ask
+    /// for fewer retries than the operator allows, never more.
+    /// Default 3. `0` disables retries for every step, whatever
+    /// the plan declares.
+    ///
+    /// The cap lives in the policy, not the plan, for the same
+    /// reason as `max_workers`: retrying is a resource decision
+    /// (worker time, repeated side effects), and a model-written
+    /// plan must not widen its own budget.
+    #[serde(default = "default_max_retries_cap")]
+    pub max_retries_cap: u32,
+    /// Hard cap on any single retry backoff delay, in
+    /// milliseconds. A step's declared `retry_backoff_ms` base is
+    /// clamped to this, and so is every exponential delay after
+    /// it. Default 5000. `0` makes every retry immediate.
+    #[serde(default = "default_max_backoff_ms")]
+    pub max_backoff_ms: u64,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -63,6 +89,14 @@ fn default_max_workers() -> usize {
     DEFAULT_MAX_WORKERS
 }
 
+fn default_max_retries_cap() -> u32 {
+    DEFAULT_MAX_RETRIES_CAP
+}
+
+fn default_max_backoff_ms() -> u64 {
+    DEFAULT_MAX_BACKOFF_MS
+}
+
 impl Default for Policy {
     fn default() -> Policy {
         Policy {
@@ -71,6 +105,8 @@ impl Default for Policy {
             command_timeout_ms: default_timeout_ms(),
             output_cap_bytes: default_output_cap(),
             max_workers: default_max_workers(),
+            max_retries_cap: default_max_retries_cap(),
+            max_backoff_ms: default_max_backoff_ms(),
         }
     }
 }
@@ -83,12 +119,17 @@ impl Policy {
             command_timeout_ms: default_timeout_ms(),
             output_cap_bytes: default_output_cap(),
             max_workers: default_max_workers(),
+            max_retries_cap: default_max_retries_cap(),
+            max_backoff_ms: default_max_backoff_ms(),
         }
     }
 
     /// Reject settings that cannot run. Called by `from_file` and by
     /// `Runtime::new`, so a zero pool width fails with a clear error
-    /// however the policy was built.
+    /// however the policy was built. The retry caps need no check:
+    /// `max_retries_cap: 0` (retries disabled) and
+    /// `max_backoff_ms: 0` (immediate retries) are both meaningful
+    /// operator settings, not errors.
     pub fn validate(&self) -> Result<(), String> {
         if self.max_workers == 0 {
             return Err(format!(

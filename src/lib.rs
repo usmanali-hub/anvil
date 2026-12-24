@@ -14,14 +14,21 @@
 //! (`{"$from_step": "<id>", "path": "..."}` for a typed value, or a
 //! `{{steps.<id>.output...}}` template embedded in a string);
 //! substitution happens at dispatch from completed `ok` outputs, and
-//! the trace names the steps that fed each step. Every step is
-//! traced to JSONL, in step order, with an optional live stream in
-//! completion order.
+//! the trace names the steps that fed each step. A step may declare
+//! `max_retries` and `retry_backoff_ms`: a failed or timed-out
+//! attempt is retried after a deterministic exponential backoff,
+//! both the retry count and every delay clamped to operator policy
+//! caps (`max_retries_cap`, `max_backoff_ms`) so a plan cannot
+//! retry forever; denials and skipped dependencies are never
+//! retried, and every attempt is recorded in the step's trace
+//! line. Every step is traced to JSONL, in step order, with an
+//! optional live stream in completion order.
 
 pub mod plan;
 pub mod policy;
 pub mod refs;
 pub mod report;
+pub mod retry;
 pub mod runtime;
 pub mod sandbox;
 pub mod tools;

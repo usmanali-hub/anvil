@@ -1,16 +1,17 @@
 use crate::plan::{Plan, ToolCall};
-use crate::refs::{resolve_references, ResolveError};
 use crate::policy::Policy;
+use crate::refs::{resolve_references, ResolveError};
+use crate::retry::RetryConfig;
 use crate::sandbox::Sandbox;
 use crate::tools::{ToolError, ToolRegistry};
-use crate::trace::{args_hash, TraceRecord, TraceWriter};
+use crate::trace::{args_hash, AttemptRecord, TraceRecord, TraceWriter};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,22 @@ pub struct StepOutcome {
     /// resolved): nothing fed a step that did not run.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resolved_from: Vec<String>,
+    /// Every attempt the step took, in order, when it took more
+    /// than the one attempt a step normally takes: attempt
+    /// number, that attempt's status and latency, and the
+    /// backoff slept after it. The outcome's own status,
+    /// result, and detail are the final attempt's; its
+    /// `latency_ms` covers all attempts plus the backoff
+    /// between them. Empty in the serialized summary for a
+    /// single-attempt step (the outcome itself is that
+    /// attempt's record) and for a step that never ran
+    /// (skipped, or its references could not be resolved).
+    /// Programmatically the vector always holds one record per
+    /// attempt actually made, so `attempts.len()` is the
+    /// attempt count: 1 for an ordinary step, 0 for one that
+    /// never ran.
+    #[serde(skip_serializing_if = "single_attempt_or_none")]
+    pub attempts: Vec<AttemptRecord>,
     /// Hash of the args the tool actually saw (after
     /// substitution), carried for the trace record. Not part of
     /// the summary JSON; the trace is where it belongs.
@@ -64,6 +81,13 @@ pub struct StepOutcome {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// Serialize `attempts` only when a step took more than one
+/// attempt, so summaries and traces of plans without retries
+/// keep their earlier shape exactly.
+fn single_attempt_or_none(attempts: &[AttemptRecord]) -> bool {
+    attempts.len() <= 1
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +100,10 @@ pub struct RunSummary {
     pub steps_failed: usize,
     pub steps_timeout: usize,
     pub steps_skipped: usize,
+    /// Steps that took more than one attempt, whatever their
+    /// final status. A step counted here is also counted under
+    /// its final status above; this is not a separate outcome.
+    pub steps_retried: usize,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
 }
@@ -141,6 +169,21 @@ impl Runtime {
     /// without running it. Either way no placeholder ever reaches
     /// a tool.
     ///
+    /// A step may declare `max_retries` and `retry_backoff_ms`
+    /// (see `retry.rs`). A failed or timed-out attempt is then
+    /// retried after a deterministic exponential backoff, with
+    /// the retry count and every delay clamped to the policy
+    /// caps. Denials, unknown tools, and bad arguments are never
+    /// retried, and a skipped step never runs at all, so it is
+    /// never retried either. Retries happen inside the step's
+    /// worker: dependents wait for the final outcome (a success
+    /// on any attempt unblocks them; exhausting the retries
+    /// fails the step and skips them transitively), batch-mates
+    /// and queued steps wait for the worker, and the step's
+    /// `latency_ms` covers every attempt plus the backoff slept
+    /// between them. Each attempt is recorded in the outcome and
+    /// in the step's trace line.
+    ///
     /// Either way the policy gate applies to every step before its
     /// tool runs, exactly as a sequential step.
     pub fn run_with_sink(
@@ -182,6 +225,7 @@ impl Runtime {
         // steps are their own count, never folded into failed.
         let steps_failed =
             outcomes.len() - steps_ok - steps_denied - steps_timeout - steps_skipped;
+        let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
         RunSummary {
             run_id,
             plan_name: plan.name.clone(),
@@ -191,6 +235,7 @@ impl Runtime {
             steps_failed,
             steps_timeout,
             steps_skipped,
+            steps_retried,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
         }
@@ -614,6 +659,10 @@ impl Runtime {
             latency_ms,
             depends_on: call.depends_on.clone(),
             resolved_from,
+            // Filled in by `run_step_guarded` for steps that ran;
+            // a step resolved without running (skipped, or its
+            // references could not be resolved) made no attempts.
+            attempts: Vec::new(),
             args_hash,
             result,
             detail,
@@ -636,15 +685,39 @@ impl Runtime {
             latency_ms: outcome.latency_ms,
             depends_on: call.depends_on.clone(),
             resolved_from: outcome.resolved_from.clone(),
+            // Every attempt is traced, but only a retried step
+            // carries the list: a single attempt is the record
+            // itself, and older traces keep their exact shape.
+            attempts: if outcome.attempts.len() > 1 {
+                outcome.attempts.clone()
+            } else {
+                Vec::new()
+            },
             detail: outcome.detail.clone(),
         }
     }
 
-    /// Run one step, converting a tool panic into a failed outcome so
-    /// a panicking tool cannot abort its batch-mates or the plan.
+    /// Run one step, retrying a failed or timed-out attempt
+    /// after a backoff when the step declares `max_retries`
+    /// (clamped to the policy caps, see `retry.rs`), and
+    /// converting a tool panic into a failed attempt so a
+    /// panicking tool cannot abort its batch-mates or the plan.
     /// `args` are the concrete args after reference substitution
     /// (the plan's own args when the step references nothing), and
-    /// `resolved_from` names the steps that fed them.
+    /// `resolved_from` names the steps that fed them. The same
+    /// args are used on every attempt: a retry re-runs the call,
+    /// it does not re-resolve references or re-ask the model.
+    ///
+    /// The retry loop runs on the step's worker, backoff sleep
+    /// included, so the worker (and, in a dependency plan, every
+    /// dependent) waits for the final outcome. That is the
+    /// simple, honest semantics: releasing the worker during
+    /// backoff would need a timer queue in the coordinator, and
+    /// a step that sleeps through its backoff is at least
+    /// visible in its latency, which covers all attempts and
+    /// the delays between them. Each attempt is recorded with
+    /// its number, status, latency, and the delay slept after
+    /// it.
     fn run_step_guarded(
         &self,
         step: usize,
@@ -652,44 +725,79 @@ impl Runtime {
         args: &Value,
         resolved_from: Vec<String>,
     ) -> StepOutcome {
+        let retry = RetryConfig::effective(call, &self.policy);
         let started = Instant::now();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_step(step, call, args, &resolved_from)
-        })) {
-            Ok(outcome) => outcome,
-            Err(_) => Self::outcome(
-                step,
-                call,
-                StepStatus::Failed,
-                started.elapsed().as_secs_f64() * 1000.0,
-                None,
-                Some(format!("tool '{}' panicked", call.tool)),
-                resolved_from,
-                args_hash(args),
-            ),
-        }
+        let mut attempts: Vec<AttemptRecord> = Vec::new();
+        let mut attempt: u32 = 0;
+        let final_attempt = loop {
+            attempt += 1;
+            let attempt_started = Instant::now();
+            let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.run_attempt(call, args)
+            })) {
+                Ok(outcome) => outcome,
+                // A panic is a tool failure like any other: the
+                // attempt is recorded failed and may be retried,
+                // because a transient panic is no more knowable
+                // than a transient error.
+                Err(_) => AttemptOutcome {
+                    status: StepStatus::Failed,
+                    result: None,
+                    detail: Some(format!("tool '{}' panicked", call.tool)),
+                    retryable: true,
+                },
+            };
+            let will_retry = outcome.retryable && attempt <= retry.max_retries;
+            let backoff_ms = if will_retry {
+                retry.delay_before_retry(attempt)
+            } else {
+                0
+            };
+            attempts.push(AttemptRecord {
+                attempt,
+                status: outcome.status.as_str().to_string(),
+                latency_ms: attempt_started.elapsed().as_secs_f64() * 1000.0,
+                backoff_ms,
+                detail: outcome.detail.clone(),
+            });
+            if !will_retry {
+                break outcome;
+            }
+            if backoff_ms > 0 {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+        };
+        let mut outcome = Self::outcome(
+            step,
+            call,
+            final_attempt.status,
+            started.elapsed().as_secs_f64() * 1000.0,
+            final_attempt.result,
+            final_attempt.detail,
+            resolved_from,
+            args_hash(args),
+        );
+        outcome.attempts = attempts;
+        outcome
     }
 
-    fn run_step(
-        &self,
-        step: usize,
-        call: &ToolCall,
-        args: &Value,
-        resolved_from: &[String],
-    ) -> StepOutcome {
-        let started = Instant::now();
-        let resolved_hash = args_hash(args);
-        let done = |status: StepStatus, result: Option<Value>, detail: Option<String>| {
-            Self::outcome(
-                step,
-                call,
-                status,
-                started.elapsed().as_secs_f64() * 1000.0,
-                result,
-                detail,
-                resolved_from.to_vec(),
-                resolved_hash.clone(),
-            )
+    /// One attempt of a step: registry lookup, policy gate, tool
+    /// execution. The `retryable` flag is the classification the
+    /// retry loop acts on. Only a failure or a timeout is
+    /// retryable: a nonzero command exit and other tool errors
+    /// can be transient, but a permission denial (policy or
+    /// sandbox), an unknown tool, and bad arguments would end
+    /// the same way on every attempt with the same args, so
+    /// retrying them would only repeat a known answer.
+    fn run_attempt(&self, call: &ToolCall, args: &Value) -> AttemptOutcome {
+        let done = |status: StepStatus,
+                    result: Option<Value>,
+                    detail: Option<String>,
+                    retryable: bool| AttemptOutcome {
+            status,
+            result,
+            detail,
+            retryable,
         };
 
         let tool = match self.registry.get(&call.tool) {
@@ -699,6 +807,7 @@ impl Runtime {
                     StepStatus::UnknownTool,
                     None,
                     Some(format!("no tool named '{}'", call.tool)),
+                    false,
                 )
             }
         };
@@ -712,15 +821,39 @@ impl Runtime {
                     spec.permission.as_str(),
                     call.tool
                 )),
+                false,
             );
         }
         match tool.run(args, &self.sandbox, &self.policy, call.timeout_ms) {
-            Ok(value) => done(StepStatus::Ok, Some(value), None),
-            Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m)),
+            Ok(value) => done(StepStatus::Ok, Some(value), None, false),
+            Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m), false),
+            Err(ToolError::BadArgs(m)) => done(
+                StepStatus::Failed,
+                None,
+                Some(ToolError::BadArgs(m).to_string()),
+                false,
+            ),
+            Err(ToolError::FailedWithOutput(m, value)) => done(
+                StepStatus::Failed,
+                Some(value),
+                Some(format!("failed: {m}")),
+                true,
+            ),
             Err(e @ ToolError::Timeout(_)) => {
-                done(StepStatus::Timeout, None, Some(e.to_string()))
+                done(StepStatus::Timeout, None, Some(e.to_string()), true)
             }
-            Err(e) => done(StepStatus::Failed, None, Some(e.to_string())),
+            Err(e) => done(StepStatus::Failed, None, Some(e.to_string()), true),
         }
     }
+}
+
+/// The result of one attempt, before the retry loop decides
+/// whether it is the step's final outcome.
+struct AttemptOutcome {
+    status: StepStatus,
+    result: Option<Value>,
+    detail: Option<String>,
+    /// True only for a failure or a timeout: the outcomes a
+    /// retry could plausibly change.
+    retryable: bool,
 }

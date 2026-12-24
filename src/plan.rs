@@ -63,6 +63,27 @@ pub struct ToolCall {
     /// are all plan errors at load.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional extra attempts after the first if this step fails
+    /// or times out. Absent (or 0) means run once. The policy's
+    /// `max_retries_cap` is a hard ceiling: the effective retry
+    /// count is the smaller of the two, so a model-written plan
+    /// cannot retry forever. Only a failed or timed-out attempt
+    /// is retried; a permission denial, an unknown tool, bad
+    /// arguments, and a skipped dependency are never retried,
+    /// because the same attempt would end the same way. See
+    /// `retry.rs`.
+    #[serde(default)]
+    pub max_retries: Option<u32>,
+    /// Optional base delay before the first retry, in
+    /// milliseconds. The delay before retry `k` is
+    /// `retry_backoff_ms * 2^(k-1)`, capped on every delay by
+    /// the policy's `max_backoff_ms`. Absent means the default
+    /// base (100 ms, still capped by policy); 0 means retry
+    /// immediately. Inert without `max_retries`: a backoff alone
+    /// does not imply a retry. The schedule is deterministic,
+    /// with no jitter.
+    #[serde(default)]
+    pub retry_backoff_ms: Option<u64>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or

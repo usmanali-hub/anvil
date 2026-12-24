@@ -2,13 +2,30 @@
 //!
 //! Reads the JSONL trace the runtime writes and produces a plain-text
 //! summary: steps by status, per-tool latency percentiles, the slowest
-//! steps, and denied steps with their reasons. Malformed lines are
-//! counted and named, never silently dropped.
+//! steps, denied steps with their reasons, and retried steps with
+//! their attempt outcomes. Malformed lines are counted and named,
+//! never silently dropped.
 
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+
+/// One attempt of a retried step, as recorded in the trace
+/// line's `attempts` list.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AttemptLine {
+    #[serde(default)]
+    pub attempt: u32,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub latency_ms: f64,
+    #[serde(default)]
+    pub backoff_ms: u64,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TraceLine {
@@ -33,6 +50,8 @@ pub struct TraceLine {
     #[serde(default)]
     pub resolved_from: Vec<String>,
     #[serde(default)]
+    pub attempts: Vec<AttemptLine>,
+    #[serde(default)]
     pub detail: Option<String>,
 }
 
@@ -56,6 +75,8 @@ pub struct Report {
     pub timed_out: Vec<TraceLine>,
     pub skipped: Vec<TraceLine>,
     pub fed_by: Vec<TraceLine>,
+    /// Steps that took more than one attempt, in trace order.
+    pub retried: Vec<TraceLine>,
     pub total_latency_ms: f64,
 }
 
@@ -89,6 +110,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut timed_out = Vec::new();
     let mut skipped = Vec::new();
     let mut fed_by = Vec::new();
+    let mut retried = Vec::new();
     let mut total_latency_ms = 0.0;
     for rec in &records {
         *by_status.entry(rec.status.clone()).or_insert(0) += 1;
@@ -96,6 +118,9 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         total_latency_ms += rec.latency_ms;
         if !rec.resolved_from.is_empty() {
             fed_by.push(rec.clone());
+        }
+        if rec.attempts.len() > 1 {
+            retried.push(rec.clone());
         }
         match rec.status.as_str() {
             "denied" => denied.push(rec.clone()),
@@ -144,6 +169,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         timed_out,
         skipped,
         fed_by,
+        retried,
         total_latency_ms,
     }
 }
@@ -246,6 +272,28 @@ pub fn render(report: &Report, source: &str) -> String {
                 rec.step,
                 rec.tool,
                 rec.resolved_from.join(", ")
+            );
+        }
+    }
+    // Only runs with retries have retried steps; the section
+    // appears only then, so reports on older traces render exactly
+    // as before. Each line shows the attempts per step: how many,
+    // and each attempt's outcome in order.
+    if !report.retried.is_empty() {
+        let _ = writeln!(out, "\nretried steps:");
+        for rec in &report.retried {
+            let outcomes: Vec<String> = rec
+                .attempts
+                .iter()
+                .map(|a| a.status.clone())
+                .collect();
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {} attempts: {}",
+                rec.step,
+                rec.tool,
+                rec.attempts.len(),
+                outcomes.join(", ")
             );
         }
     }

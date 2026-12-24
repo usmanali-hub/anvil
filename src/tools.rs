@@ -35,6 +35,14 @@ pub enum ToolError {
     BadArgs(String),
     Denied(String),
     Failed(String),
+    /// The tool ran and failed, but produced structured output
+    /// worth keeping (a command that exited nonzero still has
+    /// stdout, stderr, and an exit code). The runtime records
+    /// the step failed and carries the value as the step's
+    /// result, so no information is lost by calling it a
+    /// failure. The message alone goes in the trace detail; the
+    /// output itself never does.
+    FailedWithOutput(String, Value),
     Timeout(u64),
 }
 
@@ -44,6 +52,7 @@ impl fmt::Display for ToolError {
             ToolError::BadArgs(m) => write!(f, "bad arguments: {m}"),
             ToolError::Denied(m) => write!(f, "denied: {m}"),
             ToolError::Failed(m) => write!(f, "failed: {m}"),
+            ToolError::FailedWithOutput(m, _) => write!(f, "failed: {m}"),
             ToolError::Timeout(ms) => write!(f, "timed out after {ms} ms"),
         }
     }
@@ -445,7 +454,14 @@ impl Tool for RunCommand {
 }
 
 /// Run `sh -c <command>` in `cwd`. Kills the child on timeout. Caps captured
-/// stdout+stderr at `cap` bytes each and reports truncation.
+/// stdout+stderr at `cap` bytes each and reports truncation. A
+/// zero exit is `Ok` with the captured output; a nonzero exit
+/// (or termination by signal, where there is no exit code) is
+/// `FailedWithOutput` carrying the same captured output, so the
+/// step is recorded failed — dependents skip, retries apply —
+/// without losing stdout, stderr, or the exit code. A command
+/// whose nonzero exit is expected data (a grep with no match)
+/// should say so in the shell: `grep ... || true`.
 pub fn run_with_timeout(
     command: &str,
     cwd: &Path,
@@ -492,13 +508,22 @@ pub fn run_with_timeout(
 
     let (out_text, out_trunc) = cap_text(&out, cap);
     let (err_text, err_trunc) = cap_text(&err, cap);
-    Ok(json!({
+    let output = json!({
         "exit_code": status.code(),
         "stdout": out_text,
         "stderr": err_text,
         "stdout_truncated": out_trunc,
         "stderr_truncated": err_trunc,
-    }))
+    });
+    if status.success() {
+        Ok(output)
+    } else {
+        let message = match status.code() {
+            Some(code) => format!("command exited with code {code}"),
+            None => "command terminated by signal".to_string(),
+        };
+        Err(ToolError::FailedWithOutput(message, output))
+    }
 }
 
 fn cap_text(bytes: &[u8], cap: usize) -> (String, bool) {

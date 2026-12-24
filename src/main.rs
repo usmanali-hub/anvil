@@ -138,8 +138,16 @@ fn run_cmd(args: &[String]) -> ExitCode {
         runtime.run(&plan, trace_path.as_deref())
     };
     for outcome in &summary.outcomes {
+        // The attempt count appears only on a step that took
+        // more than one attempt, so output for other plans is
+        // unchanged.
+        let attempts = if outcome.attempts.len() > 1 {
+            format!("  ({} attempts)", outcome.attempts.len())
+        } else {
+            String::new()
+        };
         println!(
-            "step {} {:<14} {:<12} {:>8.2} ms{}",
+            "step {} {:<14} {:<12} {:>8.2} ms{}{}",
             outcome.step,
             outcome.tool,
             outcome.status.as_str(),
@@ -148,19 +156,25 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 .detail
                 .as_ref()
                 .map(|d| format!("  ({d})"))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            attempts
         );
     }
-    // The skipped count appears only when a dependency-scheduled
-    // plan actually skipped steps, so output for other plans is
-    // unchanged.
+    // The skipped and retried counts appear only when a plan
+    // actually skipped or retried steps, so output for other
+    // plans is unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
     } else {
         String::new()
     };
+    let retried = if summary.steps_retried > 0 {
+        format!(", {} retried", summary.steps_retried)
+    } else {
+        String::new()
+    };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -168,6 +182,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         summary.steps_failed,
         summary.steps_timeout,
         skipped,
+        retried,
         summary.total_latency_ms
     );
     if summary.steps_failed > 0 || summary.steps_timeout > 0 {
