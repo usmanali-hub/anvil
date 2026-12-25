@@ -22,7 +22,12 @@
 //! retry forever; denials and skipped dependencies are never
 //! retried, and every attempt is recorded in the step's trace
 //! line. Every step is traced to JSONL, in step order, with an
-//! optional live stream in completion order.
+//! optional live stream in completion order. A plan can also be
+//! dry-run with `validate_plan` (`anvil validate`): structural
+//! errors, unknown tools, steps the policy would deny,
+//! workspace-escaping literal paths, and values the policy
+//! would clamp are reported without executing any step or
+//! creating any file.
 
 pub mod plan;
 pub mod policy;
@@ -33,8 +38,10 @@ pub mod runtime;
 pub mod sandbox;
 pub mod tools;
 pub mod trace;
+pub mod validate;
 
 pub use plan::{Plan, PlanError, ToolCall};
 pub use policy::{Permission, Policy};
 pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};
+pub use validate::{validate_plan, validate_plan_text, IssueKind, Severity, ValidationIssue, ValidationReport};

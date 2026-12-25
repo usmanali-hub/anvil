@@ -3,12 +3,13 @@ use anvil::policy::Policy;
 use anvil::report;
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
+use anvil::validate::validate_plan_text;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil report <trace.jsonl>\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n"
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil validate <plan.json> [--workspace <DIR>] [--policy <policy.json>] [--json]\n  anvil report <trace.jsonl>\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n  validate  dry run: check a plan against the policy without executing\n            any step or creating any file; exit 1 on errors, 0 on\n            warnings only (--json prints the report as JSON)\n"
 }
 
 fn main() -> ExitCode {
@@ -27,6 +28,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("run") => run_cmd(&args[1..]),
+        Some("validate") => validate_cmd(&args[1..]),
         Some("report") => report_cmd(&args[1..]),
         _ => {
             eprint!("{usage}", usage = usage());
@@ -52,6 +54,85 @@ fn report_cmd(args: &[String]) -> ExitCode {
             eprintln!("cannot read trace {}: {e}", path.display());
             ExitCode::from(2)
         }
+    }
+}
+
+/// Dry run: check a plan against the policy without executing
+/// any step or creating any file (the workspace is not created
+/// either). Exit 1 when the report has errors, 0 when it has
+/// warnings only or is clean, 2 on usage or file errors, as
+/// with the other commands.
+fn validate_cmd(args: &[String]) -> ExitCode {
+    let mut plan_path: Option<PathBuf> = None;
+    let mut workspace: Option<PathBuf> = None;
+    let mut policy_path: Option<PathBuf> = None;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--workspace" => {
+                i += 1;
+                workspace = args.get(i).map(PathBuf::from);
+            }
+            "--policy" => {
+                i += 1;
+                policy_path = args.get(i).map(PathBuf::from);
+            }
+            "--json" => {
+                json = true;
+            }
+            other if plan_path.is_none() && !other.starts_with("--") => {
+                plan_path = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let plan_path = match plan_path {
+        Some(p) => p,
+        None => {
+            eprintln!("missing plan file\n{usage}", usage = usage());
+            return ExitCode::from(2);
+        }
+    };
+    // Same default as `run`: the current directory. It exists,
+    // so path checks include symlink escapes, and nothing is
+    // created either way.
+    let workspace = workspace.unwrap_or_else(|| PathBuf::from("."));
+
+    let text = match std::fs::read_to_string(&plan_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cannot read plan {}: {e}", plan_path.display());
+            return ExitCode::from(2);
+        }
+    };
+    let policy = match &policy_path {
+        Some(p) => match Policy::from_file(p) {
+            Ok(pol) => pol,
+            Err(e) => {
+                eprintln!("cannot load policy: {e}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Policy::default(),
+    };
+
+    let report = validate_plan_text(&text, &builtin_tools(), &policy, Some(&workspace));
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        print!("{}", report.render(&plan_path.display().to_string()));
+    }
+    if report.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
     }
 }
 

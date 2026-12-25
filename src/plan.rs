@@ -196,7 +196,12 @@ impl Plan {
         Plan::from_str(&text)
     }
 
-    fn validate(&self) -> Result<(), PlanError> {
+    /// Structural validation, run by `from_str` at load and
+    /// reused by the dry-run validator (`validate.rs`), which
+    /// reports the error alongside its per-step findings
+    /// instead of stopping at it. Returns the first structural
+    /// error found.
+    pub fn validate(&self) -> Result<(), PlanError> {
         if self.steps.is_empty() {
             return Err(PlanError::Empty);
         }

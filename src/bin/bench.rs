@@ -44,11 +44,18 @@
 //!    recovered by retries against the same step with no retries
 //!    configured, which simply fails. Median and range over
 //!    interleaved runs.
+//! 8. Validation: dry-running a generated 500-step dependency
+//!    plan (50 layers of 10, clamp warnings on the exec steps)
+//!    against the baselines of parsing the same plan text
+//!    alone and actually running the same plan. The dry-run
+//!    rows are per-call means over batches of calls, wall and
+//!    process CPU; the run row is single executions.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
+use anvil::validate::{validate_plan, validate_plan_text};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -718,6 +725,127 @@ fn bench_retries() {
     println!("max_retries 3, backoff 10 ms  {rec_med:>8.3} ms   range {rec_lo:.3}-{rec_hi:.3} ms   3 attempts, step ok");
 }
 
+
+fn bench_validate() {
+    // A generated 500-step dependency plan: 50 layers of 10
+    // steps, each step depending on the step one layer above
+    // it in its column (parallel width 10, depth 50). Tools
+    // rotate so every check runs: 50 run_command steps carry
+    // timeout/retry/backoff values the policy clamps (150
+    // warnings to build), the rest are write_file, read_file,
+    // and list_dir steps with literal paths to check against
+    // the workspace.
+    let ws = std::env::temp_dir().join("anvil-bench-validate-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(ws.join("notes")).unwrap();
+    std::fs::write(ws.join("seed.txt"), "anvil validation benchmark seed\n").unwrap();
+    let steps = 500;
+    let mut parts: Vec<String> = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let dep = if i >= 10 {
+            format!(r#","depends_on":["s{}"]"#, i - 10)
+        } else {
+            String::new()
+        };
+        let step = match i % 10 {
+            0 => format!(
+                r#"{{"id":"s{i}","tool":"run_command","args":{{"command":"true"}},"timeout_ms":60000,"max_retries":10,"retry_backoff_ms":60000{dep}}}"#
+            ),
+            1..=3 => format!(
+                r#"{{"id":"s{i}","tool":"write_file","args":{{"path":"notes/f{i}.txt","content":"anvil bench\n"}}{dep}}}"#
+            ),
+            4..=6 => format!(
+                r#"{{"id":"s{i}","tool":"read_file","args":{{"path":"seed.txt"}}{dep}}}"#
+            ),
+            _ => format!(r#"{{"id":"s{i}","tool":"list_dir","args":{{"path":"."}}{dep}}}"#),
+        };
+        parts.push(step);
+    }
+    let plan_text = format!(
+        "{{\"name\":\"bench-validate\",\"steps\":[{}]}}",
+        parts.join(",")
+    );
+    let plan = Plan::from_str(&plan_text).unwrap();
+    let registry = builtin_tools();
+    let policy = Policy::permissive();
+
+    // One warm validation to prove the shape being measured.
+    let warm = validate_plan(&plan, &registry, &policy, Some(&ws));
+    assert_eq!(warm.step_count, steps);
+    assert_eq!(warm.error_count, 0, "bench plan should validate clean of errors");
+    assert_eq!(warm.warning_count, 150, "50 exec steps x 3 clamps");
+    assert_eq!(warm.parallel_width, 10);
+    assert_eq!(warm.depth, 50);
+
+    // Three sides, interleaved with rotating order so machine
+    // drift hits all of them: parse alone (the baseline
+    // validation adds to), validate a parsed plan, and
+    // validate the plan text end to end (parse plus checks,
+    // the CLI path minus file IO). Each sample is a batch of
+    // calls timed together and divided, because one call is
+    // far below timer noise on this shared VM; wall and
+    // process CPU are both recorded, CPU being the comparable
+    // number under neighbour load.
+    let batch = 50;
+    let samples = 21;
+    let sides: [&dyn Fn() -> usize; 3] = [
+        &|| Plan::from_str(&plan_text).unwrap().steps.len(),
+        &|| validate_plan(&plan, &registry, &policy, Some(&ws)).warning_count,
+        &|| validate_plan_text(&plan_text, &registry, &policy, Some(&ws)).warning_count,
+    ];
+    let mut wall_us: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut cpu_us: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for sample in 0..samples {
+        for slot in 0..3 {
+            let side = (sample + slot) % 3;
+            let started = Instant::now();
+            let cpu_started = cpu_now_ms();
+            let mut total = 0usize;
+            for _ in 0..batch {
+                total += std::hint::black_box(sides[side]());
+            }
+            cpu_us[side].push((cpu_now_ms() - cpu_started) * 1000.0 / batch as f64);
+            wall_us[side].push(started.elapsed().as_secs_f64() * 1e6 / batch as f64);
+            assert!(total > 0);
+        }
+    }
+    let labels = [
+        "parse plan text only (baseline)",
+        "validate parsed plan",
+        "validate plan text (parse + checks)",
+    ];
+    println!(
+        "\nplan validation, {steps}-step dependency plan (width 10, depth 50, 150 clamp warnings), per call over {samples} batches of {batch}, interleaved"
+    );
+    for side in 0..3 {
+        let (wmean, _wp50, wp95) = stats(wall_us[side].clone());
+        let (cmean, _cp50, cp95) = stats(cpu_us[side].clone());
+        println!(
+            "{:<38} wall mean {wmean:>8.1} us   p95 {wp95:>8.1} us   CPU mean {cmean:>8.1} us   p95 {cp95:>8.1} us",
+            labels[side]
+        );
+    }
+
+    // Baseline that matters to a caller: running the same
+    // plan. Single executions, wall clock, spawns and writes
+    // included; validation is the price of knowing the plan
+    // is sound before paying this.
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+    let run_samples = 11;
+    let mut run_ms: Vec<f64> = Vec::with_capacity(run_samples);
+    for _ in 0..run_samples {
+        let started = Instant::now();
+        let summary = runtime.run(&plan, None);
+        run_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(summary.steps_ok, steps, "validate bench run step failed");
+    }
+    let (rmean, rp50, rp95) = stats(run_ms);
+    println!(
+        "{:<38} wall mean {rmean:>8.1} ms   p50 {rp50:>8.1} ms   p95 {rp95:>8.1} ms   ({run_samples} single runs)",
+        "run the same plan (baseline)"
+    );
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -753,5 +881,8 @@ fn main() {
     }
     if want("retries") {
         bench_retries();
+    }
+    if want("validate") {
+        bench_validate();
     }
 }

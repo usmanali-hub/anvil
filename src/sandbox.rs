@@ -11,6 +11,14 @@ pub struct Sandbox {
 impl Sandbox {
     pub fn new(root: &Path) -> std::io::Result<Sandbox> {
         std::fs::create_dir_all(root)?;
+        Sandbox::existing(root)
+    }
+
+    /// Open a workspace that must already exist, creating
+    /// nothing. The dry-run validator uses this so checking a
+    /// plan never creates the workspace it checks against;
+    /// `resolve` itself only reads the filesystem.
+    pub fn existing(root: &Path) -> std::io::Result<Sandbox> {
         let root = root.canonicalize()?;
         Ok(Sandbox { root })
     }
