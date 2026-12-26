@@ -2,7 +2,7 @@
 
 Anvil: a fast, safe agent runtime in Rust.
 
-Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Or steps can declare `depends_on` ids: each step then runs once its dependencies complete ok, independent ready steps run in parallel on the same pool, and dependents of a step that did not complete ok are skipped with the reason traced. A step's args can reference the output of an earlier step it directly depends on, so a search step can hand its top hit's path to a read step and the read can hand its content to a write, all in one plan. A step may also declare retries: a failed or timed-out attempt is re-run after an exponential backoff, with the retry count and every delay clamped to caps in the operator's policy, so a model-written plan cannot retry forever. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary. Before any of that, `anvil validate` dry-runs a plan against the policy — structural errors, unknown tools, steps the policy would deny, workspace-escaping paths, and values the policy would clamp — without executing a single step or creating a single file.
+Anvil executes an agent's plan (a list of tool calls) against a registry of tools. Every tool carries a permission level. Write and Exec calls pass a policy gate before they run. File tools cannot leave the workspace directory. Consecutive steps that share a `group` name run in parallel on a bounded worker pool (policy `max_workers`, default 4); every other step is a sequential barrier. Or steps can declare `depends_on` ids: each step then runs once its dependencies complete ok, independent ready steps run in parallel on the same pool, and dependents of a step that did not complete ok are skipped with the reason traced. A step's args can reference the output of an earlier step it directly depends on, so a search step can hand its top hit's path to a read step and the read can hand its content to a write, all in one plan. A step may also declare retries: a failed or timed-out attempt is re-run after an exponential backoff, with the retry count and every delay clamped to caps in the operator's policy, so a model-written plan cannot retry forever. Every step is traced to JSONL, ready for an eval scorer, `--stream` prints each trace line live as its step completes, and `anvil report` turns the trace into a readable summary — per-tool outcome counts and latency aggregates, slowest steps with their share of the total, retry and backoff totals, a `--json` form, and `--compare` diffing a new trace against an old one so a regression between runs is a number. Before any of that, `anvil validate` dry-runs a plan against the policy — structural errors, unknown tools, steps the policy would deny, workspace-escaping paths, and values the policy would clamp — without executing a single step or creating a single file.
 
 ## Why Rust for an agent runtime
 
@@ -29,7 +29,7 @@ plan.json ──► Runtime ──► Policy gate ──► Tool ──► Sandb
 - `src/tools.rs` — the tool trait, argument specs, the registry, and the built-in tools: `read_file`, `write_file`, `list_dir`, `search_text`, `run_command` (timeout with kill, capped output).
 - `src/runtime.rs` — the execution loop. Same-group batches run concurrently on a bounded worker pool of std threads (at most `max_workers` steps at once, outcomes collected over a channel); dependency plans run on a coordinator plus the same bounded pool, dispatching each step when its dependencies have all completed ok and skipping dependents of a step that did not; dispatch is also where output references are substituted from the completed outputs, so workers only ever see concrete args. A step that declares `max_retries` re-runs a failed or timed-out attempt on its worker after a backoff, inside the same dispatch, so dependents and batch-mates only ever see the final outcome. Denied, failed, timed-out, and even panicking steps are recorded and never abort their batch-mates, their independent branches, or the plan. Trace records and run output stay ordered by step index; an optional sink receives each record in completion order for `--stream`.
 - `src/trace.rs` — JSONL trace records: run id, step, tool, permission, args hash, status, latency, plus step `id` and `depends_on` on dependency-scheduled steps so a scorer can reconstruct the graph, `resolved_from` naming the steps whose outputs were substituted into a step's args (the args hash then covers the resolved args the tool saw), and `attempts` listing every attempt of a retried step with its number, outcome, latency, and the backoff slept after it. The shape mirrors what an agentbench-style scorer consumes.
-- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool latency percentiles, slowest steps, denials and dependency skips with reasons, the steps fed by earlier outputs, and retried steps with their attempts per step.
+- `src/report.rs` — trace summarization for `anvil report`: steps by status, per-tool outcome counts (ok/denied/failed/timeout/skipped/unknown/other) and latency aggregates (total, share of total step latency, mean, p50, p95, p99, max), slowest steps with their share, denials and dependency skips with reasons, the steps fed by earlier outputs, retried steps with their attempts per step and the retry/backoff totals, a JSON render, and `compare` diffing two reports (per-status and per-tool deltas, new minus old, tools only in one trace named).
 - `src/validate.rs` — plan validation, the dry run behind `anvil validate` and the `validate_plan`/`validate_plan_text` library calls: structural errors reused from plan loading, unknown tools, predicted policy denials, workspace escapes in literal `path` arguments (through the same sandbox resolution the tools use, read-only), missing or mistyped arguments, and retry/backoff/timeout clamps as warnings, plus the plan's shape (step count, scheduling mode, parallel width and depth, predicted denials). It executes nothing and creates nothing, not even the workspace.
 
 Dependencies: `serde` and `serde_json` only. No async runtime; std threads and channels where needed.
@@ -232,6 +232,41 @@ Exit code 0, and `/tmp/anvil-validate-ws` is still empty afterwards. Semantics, 
 
 What validation cannot do, stated plainly: it cannot predict runtime failures. A file that does not exist yet, a command that exits nonzero, a search with no matches feeding a `matches.0.path` reference, a step timing out, or a dependency failing and skipping its dependents are runtime outcomes, not validation findings. Values substituted from earlier steps' outputs are runtime data: the reference's shape and licensing are checked structurally, but what it will contain — a path, a type, a missing field — is reported as unverifiable, and the substituted value passes the same policy gate, sandbox, and argument checks at dispatch, so a referenced `../outside.txt` is still denied then. Validation also reads the workspace as it is now: a symlink created after validation, or a file deleted before the run, changes what the run sees. A clean validation means the plan is sound against the policy and the current workspace, not that the run will succeed.
 
+### Trace report depth and run comparison
+
+`anvil report <trace.jsonl>` aggregates the whole trace, not just its latencies. Per tool it counts outcomes — ok, denied, failed, timeout, skipped, plus unknown-tool and any unrecognized status counted as `other`, never dropped — and latency: total, share of the total step latency, mean, p50, p95, p99, max. Retries aggregate per tool and per run (extra attempts beyond the first, backoff slept). The slowest steps carry their share of the total, ties keep trace order, `--slowest N` sizes that list (default 5), and the header names the trace's run ids, so an appended trace file holding two runs says so instead of pretending to be one. `--json` prints the same numbers machine-readable for a caller gating on them.
+
+`anvil report <new.jsonl> --compare <old.jsonl>` diffs two runs. Every delta is new minus old and the header says which trace is which, so the signs cannot be read backwards. Two generated 10,000-step traces (same shape, the new one's latencies scaled 1.1x) compare as:
+
+```
+anvil trace comparison: /tmp/anvil-new.jsonl (new) vs /tmp/anvil-old.jsonl (old)
+steps: 10000 -> 10000 (+0)
+total step latency: 493744.70 ms -> 553010.48 ms (+59265.78 ms, +12.0%)
+retries: 400 -> 400 (+0), backoff 30000 ms -> 30000 ms
+
+steps by status (old -> new):
+  denied         303 -> 296 (-7)
+  failed         440 -> 410 (-30)
+  ok             8958 -> 9007 (+49)
+  skipped_dependency 99 -> 95 (-4)
+  timeout        200 -> 192 (-8)
+
+per-tool deltas (new - old):
+  tool            count     ok denied failed timeout skipped retries    total ms     mean ms      p95 ms
+  list_dir           +0    +24    -19     -2     -8     +5      +0    +9792.70       +4.90       +9.48
+                 mean 50.06 -> 54.96 ms (+9.8%), p95 94.80 -> 104.28 ms (+10.0%)
+  ...
+```
+
+Semantics, stated exactly:
+
+- **Outcome counts split the count.** Each tool's ok + denied + failed + timeout + skipped + unknown + other equals its step count. The ok rate counts denied and skipped steps against the tool: they are steps the plan asked for that produced no result.
+- **Latency covers every step of the tool.** A denied or skipped step contributes its recorded latency (normally 0), so per-tool totals sum to the report's total step latency and shares sum to 100%. Totals and shares are of summed step latency: a parallel run's wall clock is smaller than that sum because steps overlap, and the trace carries no timestamps, so no wall-clock figure is invented.
+- **Comparison is pure arithmetic on two summaries.** Per-status and per-tool deltas (count, ok, denied, failed, timeout, skipped, retries, total/mean/p95 latency), tools present in only one trace named and still given a delta row from zero, malformed-line counts on both sides, and each side's slowest step. A percent delta against an old value of zero is refused — printed `n/a (was 0)`, `null` in JSON — because a percent of nothing is not a number. `--compare --json` emits both reports in full plus the delta rows, so CI can fail on a p95 regression without parsing text.
+- **The library form** is `summarize` / `compare` (also re-exported at the crate root), with `render`, `render_json`, `render_comparison`, and `render_comparison_json`. Comparing costs no re-read: both sides are already summarized.
+
+What the report cannot do, stated plainly: it aggregates what the trace recorded and nothing else. Args are hashed in the trace, so there is no per-argument breakdown; there are no timestamps, so no timeline, no wall clock, and no "when did it slow down" — only totals, percentiles, and the slowest steps. Percentiles are nearest-rank over the tool's steps, so on a tool with three steps p95 is just its slowest step; the count column is right there to judge that by. Comparison aligns tools and statuses, not steps: two traces of different plans compare as aggregates, and a step-level diff is the caller's job with the JSON form.
+
 ## Quickstart
 
 ```bash
@@ -255,8 +290,10 @@ mkdir -p /tmp/anvil-ws
   --policy examples/policy.json \
   --trace /tmp/anvil-ws/trace.jsonl
 
-# summarize the trace
+# summarize the trace (per-tool outcomes and latency, slowest
+# steps; --json for the same numbers machine-readable)
 ./target/release/anvil report /tmp/anvil-ws/trace.jsonl
+./target/release/anvil report /tmp/anvil-ws/trace.jsonl --json
 
 # run the parallel demo with live streaming trace lines
 mkdir -p /tmp/anvil-par
@@ -293,54 +330,68 @@ mkdir -p /tmp/anvil-retry
   --trace /tmp/anvil-retry/trace.jsonl
 cat /tmp/anvil-retry/notes/result.txt
 ./target/release/anvil report /tmp/anvil-retry/trace.jsonl
+
+# compare two runs: deltas are new minus old, per status and
+# per tool (here the retry run against the demo run)
+./target/release/anvil report /tmp/anvil-retry/trace.jsonl \
+  --compare /tmp/anvil-ws/trace.jsonl
 ```
 
 Demo output from an actual run (exit code 1, because the plan contains a deliberate timeout):
 
 ```
-step 0 write_file     ok               0.06 ms
-step 1 write_file     ok               0.07 ms
-step 2 search_text    ok               0.08 ms
+step 0 write_file     ok               0.08 ms
+step 1 write_file     ok               0.05 ms
+step 2 search_text    ok               0.16 ms
 step 3 read_file      ok               0.02 ms
-step 4 list_dir       ok               0.03 ms
-step 5 run_command    ok               6.29 ms
-step 6 run_command    timeout        305.80 ms  (timed out after 300 ms)
+step 4 list_dir       ok               0.12 ms
+step 5 run_command    ok               6.25 ms
+step 6 run_command    timeout        301.50 ms  (timed out after 300 ms)
 step 7 read_file      denied           0.00 ms  (path traversal rejected: ../outside.txt)
 
-run-1797701593597: 8 steps, 6 ok, 1 denied, 0 failed, 1 timeout, 312.46 ms total
+run-1798306316775: 8 steps, 6 ok, 1 denied, 0 failed, 1 timeout, 308.40 ms total
 ```
 
 And the report on that run's trace:
 
 ```
 anvil trace report: /tmp/anvil-ws/trace.jsonl
-8 steps, 312.35 ms total step latency
+8 steps, 308.18 ms total step latency
+run ids: run-1798306316775
 
 steps by status:
   denied         1
   ok             6
   timeout        1
 
+per-tool outcomes:
+  tool            count     ok denied failed timeout skipped retries    ok % share %
+  list_dir            1      1      0      0      0      0      0   100.0     0.0
+  read_file           2      1      1      0      0      0      0    50.0     0.0
+  run_command         2      1      0      0      1      0      0    50.0    99.9
+  search_text         1      1      0      0      0      0      0   100.0     0.1
+  write_file          2      2      0      0      0      0      0   100.0     0.0
+
 per-tool latency (ms):
-  tool            count       mean        p50        p95        max
-  list_dir            1       0.03       0.03       0.03       0.03
-  read_file           2       0.01       0.02       0.02       0.02
-  run_command         2     156.04     305.80     305.80     305.80
-  search_text         1       0.08       0.08       0.08       0.08
-  write_file          2       0.06       0.07       0.07       0.07
+  tool            count      total       mean        p50        p95        p99        max
+  list_dir            1       0.12       0.12       0.12       0.12       0.12       0.12
+  read_file           2       0.03       0.01       0.02       0.02       0.02       0.02
+  run_command         2     307.75     153.87     301.50     301.50     301.50     301.50
+  search_text         1       0.16       0.16       0.16       0.16       0.16       0.16
+  write_file          2       0.13       0.06       0.08       0.08       0.08       0.08
 
 slowest steps:
-  step 6    run_command    timeout          305.80 ms
-  step 5    run_command    ok                 6.29 ms
-  step 2    search_text    ok                 0.08 ms
-  step 1    write_file     ok                 0.07 ms
-  step 0    write_file     ok                 0.06 ms
+  step 6    run_command    timeout          301.50 ms   97.8% of total
+  step 5    run_command    ok                 6.25 ms    2.0% of total
+  step 2    search_text    ok                 0.16 ms    0.1% of total
+  step 4    list_dir       ok                 0.12 ms    0.0% of total
+  step 0    write_file     ok               0.08 ms    0.0% of total
 
 denied steps:
   step 7    read_file      path traversal rejected: ../outside.txt
 
 timed-out steps:
-  step 6    run_command        305.80 ms  timed out after 300 ms
+  step 6    run_command        301.50 ms  timed out after 300 ms
 ```
 
 Malformed trace lines are counted and named by line number in the report, never silently dropped.
@@ -447,14 +498,31 @@ run the same plan (baseline)           wall mean    308.7 ms   p50    308.5 ms  
 
 Read that honestly: validation is not free. Checking a parsed plan costs about 2.4x parsing it (2.85 ms against 1.17 ms of CPU for 500 steps, about 5.7 microseconds of CPU per step), because every step gets its tool, permission, argument, path, and clamp checks and 150 warning messages are built; distinct literal paths are resolved through the sandbox once each, and the write steps' 150 distinct paths are the filesystem-touching part. End to end from plan text it is about 3.85 ms of CPU (7.7 microseconds per step), against about 309 ms of wall clock to run the same plan — roughly 1-2% of the run it gates, and that run is mostly 50 command spawns and 150 file writes. A plan whose steps do real work makes the ratio smaller; a plan of 500 instant steps is close to the worst case for it. The point of the number is that gating a model-written plan before it runs costs milliseconds, not a second execution.
 
-Run it yourself: `cargo run --release --bin bench` (or one section, for example `cargo run --release --bin bench -- validate`). Numbers vary by machine; the runtime overhead sits in microseconds, far below model latency.
+Report depth on a generated 10,000-step trace (5 tools rotating, about 90% ok with failed/denied/timeout/skipped scattered, 200 retried steps), against the baseline a caller would otherwise write: a Python script computing the same aggregates from the same trace file (per-tool outcome counts, total/mean/p50/p95/p99/max, retries and backoff, slowest five — its numbers matched anvil's exactly on the measured file), and `grep -c` counting one status, which does far less. In-process figures are the median of three bench runs, each the mean over 21 batches of 20 calls, sides interleaved; CLI figures are medians of 21 process runs, spawn included. CPU time is the comparable in-process number on this shared VM (load average about 0.7 while these were measured, so wall means ran about 1.2x the CPU means):
+
+```
+report, 10000-step trace (5 tools, mixed statuses, 200 retried steps), per call, median of 3 bench runs
+summarize + render (one trace)         CPU mean   15.410 ms   p95   17.309 ms
+summarize + render JSON (one trace)    CPU mean   15.093 ms   p95   16.214 ms
+summarize x2 + compare + render        CPU mean   31.218 ms   p95   33.197 ms
+
+same trace file through the CLI, median of 21 runs, process spawn included
+anvil report                           26.341 ms
+anvil report --compare (two traces)    48.638 ms
+python3 aggregate script (baseline)   102.804 ms   (python3 startup alone: 26.435 ms; anvil startup: 1.246 ms)
+grep -c '"status":"ok"' (baseline)      2.314 ms   (one count only; no parse, no aggregates)
+```
+
+Read that honestly: most of anvil's 15.4 ms is JSON parsing — about 1.5 microseconds of CPU per trace line to deserialize every field — and the aggregation and rendering on top are small beside it; JSON rendering costs no more than text. Comparing two traces costs almost exactly two summaries (31.2 ms against 2 x 15.4), because the comparison itself is arithmetic on aggregates. Against the Python baseline the CLI is about 3.9x faster end to end, and that flatters Python less than it looks: 26.4 ms of its 102.8 ms is interpreter startup, so excluding startup on both sides the aggregation itself is roughly 76 ms of Python against 15.4 ms of anvil, about 5x. Grep wins its row by not doing the job — one substring count, no parse — which is the right tool for "how many ok" and no tool at all for percentiles, outcome splits, or a run comparison. A 10,000-step trace is already a large agent run; at that size the full report costs about 26 ms from the shell, so gating CI on `--compare --json` is effectively free next to the run that produced the traces.
+
+Run it yourself: `cargo run --release --bin bench` (or one section, for example `cargo run --release --bin bench -- report`). Numbers vary by machine; the runtime overhead sits in microseconds, far below model latency.
 
 ## Safety model
 
 1. **Permission levels.** Every tool declares ReadOnly, Write, or Exec. The policy file allow-lists Write and Exec tools by name. Anything not listed is denied and recorded, never executed.
 2. **Workspace confinement.** File tools resolve every path inside the workspace. Parent components, absolute escapes, and symlink escapes are rejected before any IO. `search_text` applies the same rule during its walk.
 3. **Command limits.** `run_command` runs with a hard timeout (the child is killed) and capped stdout/stderr. The policy sets the ceiling; a step's `timeout_ms` can only tighten it.
-4. **Trace everything.** Every step lands in the JSONL trace with its status and latency, including denials and timeouts. `anvil report` makes that audit readable.
+4. **Trace everything.** Every step lands in the JSONL trace with its status and latency, including denials and timeouts. `anvil report` makes that audit readable, and `--compare` makes a change between two runs a signed number per tool and status instead of an eyeball; malformed trace lines are counted and named in both, never silently dropped.
 5. **Parallelism changes timing, not authority.** A group only overlaps execution. Every step in a batch passes the same policy gate, sandbox, timeout, and trace as a sequential step, and the trace stays in step order so the audit reads the same either way. The worker pool is an operator-set concurrency cap (`max_workers` in the policy): a plan can request a group, but it cannot widen the pool it runs on.
 6. **Result passing moves data, not authority.** A substituted value passes the same policy gate, sandbox, and tool validation as a literal: a referenced `../outside.txt` path is denied by the sandbox, and a referencing write step is denied when write is not allow-listed. A reference is only ever to an earlier step the referencing step directly depends on, validated at load, and a referenced step that did not complete ok skips the referencing step rather than letting it run on a placeholder.
 7. **Retries are bounded by the operator, not the plan.** A step may declare `max_retries` and `retry_backoff_ms`, but the policy's `max_retries_cap` and `max_backoff_ms` clamp both, so a model-written plan cannot retry forever or sleep unboundedly between attempts. Only a failed or timed-out attempt is retried; a denial is final on the first attempt, so retries can never wear down the policy gate or the sandbox, and every attempt is recorded in the trace.
@@ -463,7 +531,7 @@ Run it yourself: `cargo run --release --bin bench` (or one section, for example 
 
 ## Tests
 
-`cargo test` — 106 tests, all passing:
+`cargo test` — 118 tests, all passing:
 
 - permission denial (a denied write creates no file)
 - allowed write then read round-trip
@@ -489,6 +557,7 @@ Run it yourself: `cargo run --release --bin bench` (or one section, for example 
 - result passing: a write-read-write chain passes content by reference with `resolved_from` traced, no output dumped into the trace, and the args hash covering the resolved args; a search-read-write pipeline reads the top hit by referenced `matches.0.path` and writes a summary embedding count, path, and content by template, repeated references named once; a diamond join references both branches; the object form preserves JSON types (number, boolean, object, array, nested field, whole output, references nested in arrays and objects) while the template form stringifies non-strings as compact JSON, inserts the whole output without a path, and always produces a string; a failed or denied referenced step skips the referencing step without running it, traced with the reason; a path missing from an ok output fails the step without running it and skips its dependents; unknown, self, forward, dependency-less, and transitive-only references are rejected at load naming the step and id, as are malformed reference objects and templates; a substituted traversal path is still denied by the sandbox for both read and write; the policy gate still denies a referencing write step; the CLI runs the refs example clean and the report names the fed steps
 
 - validation: a clean plan reports no issues with a true summary (step count, scheduling, width, depth, permission counts, predicted denials); validating a plan whose steps would create files creates neither file and leaves the workspace empty, and a missing workspace is warned about and not created; unknown tools are errors counted separately from predicted denials; write and exec steps the policy does not allow-list are predicted denials while read-only steps pass under the default policy; `..`, nested `..`, absolute-outside, and symlink-escape literal paths are workspace-escape errors, an absolute path inside the workspace passes, and without a workspace it is an unverifiable warning; a dependency cycle, duplicate ids, an unknown dependency, and bad output references (no licensing edge, unknown id, malformed template) are structural errors reported alongside the per-step findings in one pass, with width and depth 0 on an invalid graph, and malformed JSON is one structural error with no steps; retry, backoff (base and later exponential delay), and timeout clamps are warnings with both numbers named, as are an inert backoff and retries disabled by a zero cap; missing and mistyped required arguments are errors while typo'd and mistyped optional arguments warn; a dependency diamond reports width 2 and depth 3 with effective parallelism capped by the pool, and parallel groups report the largest batch and the batch count; a referenced path is unverifiable rather than an escape; ineffective allow-list entries warn and a zero pool is a policy error; a step denied by both gate and sandbox counts once in predicted denials; a programmatically built plan is structurally rechecked; the CLI exits 0 on the warnings-only example without creating its workspace, exits 1 with JSON naming the escape on the demo plan without creating its files, and exits 2 on a missing plan file
+- report depth and comparison: per-tool outcome counts split the count by final status (an unrecognized status lands in `other`, counted), per-tool latency totals sum to the report total with shares of it, p99 and ok rate are exact on known inputs, retries and backoff aggregate per tool and per run, run ids are distinct in first-seen order with empty ids omitted, slowest steps carry their share with ties in trace order and a caller-sized list, an empty trace reports zeros and compares clean, the JSON report carries the same numbers, comparison deltas are new minus old per status and per tool, tools only in one trace are named and still get a delta row from zero, a percent delta against an old zero is `n/a` in text and `null` in JSON, malformed lines are counted on both sides of a comparison, and the CLI runs `--json`, `--compare`, and `--slowest` with exit 2 on unknown arguments, a missing `--compare` file, a non-numeric `--slowest`, and missing trace files
 
 ## Limits, stated honestly
 
@@ -504,6 +573,7 @@ Run it yourself: `cargo run --release --bin bench` (or one section, for example 
 - Retries repeat side effects and re-run the identical call: a retried command runs again, so non-idempotent steps can double-apply, and a deterministic failure burns its attempts and backoff before failing as it would have at once. There is no overall step deadline (each attempt gets the full per-step timeout; the worst case is attempts times timeout plus backoff, bounded by the policy caps), no jitter (steps that fail together retry together), and no live streaming of attempts — `--stream` reports the step once, at its final outcome, with every attempt in its trace line.
 - Validation is a static check against the policy and the workspace as they are now. It cannot predict runtime failures (missing files, nonzero exits, empty searches feeding references, timeouts, dependency skips), cannot judge values substituted from earlier outputs (reported unverifiable; the gate and sandbox judge them at dispatch), checks symlink escapes only when the workspace exists, and reports the first structural error only, as plan loading does, alongside the per-step findings. A clean validation means the plan is sound to run, not that the run will succeed.
 - Result passing holds every completed step's output in memory for the whole run and clones each substituted value into the referencing step's args, so large outputs referenced by many steps cost memory and copies. References consume completed outputs whole; there is no streaming or partial-output reference, no wildcard or filter in paths, no default for a missing path (the step fails without running), and no escape for a literal `{{` in a string argument. A reference requires a direct `depends_on` edge to an earlier step, so group/barrier plans cannot use references at all.
+- The report aggregates only what the trace recorded: args are hashed, so no per-argument breakdown, and there are no timestamps, so totals and shares are of summed step latency (a parallel run's wall clock is smaller), with no timeline and no wall-clock figure. Percentiles are nearest-rank, so on a tool with few steps p95/p99 are just its slowest steps. Comparison aligns tools and statuses, not steps, and reads both traces fully into memory; a trace far beyond 10,000 steps costs memory and parse time in proportion (about 1.5 microseconds of CPU per line measured), with no streaming or sampling mode.
 
 ## Roadmap
 

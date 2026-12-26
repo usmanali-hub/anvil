@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil validate <plan.json> [--workspace <DIR>] [--policy <policy.json>] [--json]\n  anvil report <trace.jsonl>\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n  validate  dry run: check a plan against the policy without executing\n            any step or creating any file; exit 1 on errors, 0 on\n            warnings only (--json prints the report as JSON)\n"
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil validate <plan.json> [--workspace <DIR>] [--policy <policy.json>] [--json]\n  anvil report <trace.jsonl> [--compare <old-trace.jsonl>] [--slowest <N>] [--json]\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n  validate  dry run: check a plan against the policy without executing\n            any step or creating any file; exit 1 on errors, 0 on\n            warnings only (--json prints the report as JSON)\n  report    summarize a trace: per-tool outcomes and latency,\n            slowest steps, retries. --compare diffs it against an\n            older trace (deltas are new minus old); --slowest sets\n            the slowest-steps list length (default 5); --json\n            prints the report or comparison as JSON\n"
 }
 
 fn main() -> ExitCode {
@@ -37,22 +37,108 @@ fn main() -> ExitCode {
     }
 }
 
+/// Summarize a trace, or compare it against an older trace with
+/// `--compare` (the positional trace is the new one; deltas are
+/// new minus old). `--slowest N` sizes the slowest-steps list,
+/// `--json` prints the report or comparison as JSON. Exit 2 on
+/// usage or file errors, as with the other commands; a report
+/// itself never fails on trace content — malformed lines are
+/// counted in it.
 fn report_cmd(args: &[String]) -> ExitCode {
-    let path = match args.first() {
-        Some(p) => PathBuf::from(p),
+    let mut path: Option<PathBuf> = None;
+    let mut compare_path: Option<PathBuf> = None;
+    let mut slowest: usize = 5;
+    let mut json = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--compare" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => compare_path = Some(PathBuf::from(p)),
+                    None => {
+                        eprintln!("--compare needs a trace file\n{usage}", usage = usage());
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--slowest" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<usize>().ok()) {
+                    Some(n) => slowest = n,
+                    None => {
+                        eprintln!("--slowest needs a count\n{usage}", usage = usage());
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--json" => {
+                json = true;
+            }
+            other if path.is_none() && !other.starts_with("--") => {
+                path = Some(PathBuf::from(other));
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 1;
+    }
+
+    let path = match path {
+        Some(p) => p,
         None => {
             eprintln!("missing trace file\n{usage}", usage = usage());
             return ExitCode::from(2);
         }
     };
-    match report::summarize_file(&path, 5) {
-        Ok(rep) => {
-            print!("{}", report::render(&rep, &path.display().to_string()));
-            ExitCode::SUCCESS
-        }
+    let new_report = match report::summarize_file(&path, slowest) {
+        Ok(rep) => rep,
         Err(e) => {
             eprintln!("cannot read trace {}: {e}", path.display());
-            ExitCode::from(2)
+            return ExitCode::from(2);
+        }
+    };
+    match &compare_path {
+        None => {
+            if json {
+                println!("{}", report::render_json(&new_report, &path.display().to_string()));
+            } else {
+                print!("{}", report::render(&new_report, &path.display().to_string()));
+            }
+            ExitCode::SUCCESS
+        }
+        Some(old_path) => {
+            let old_report = match report::summarize_file(old_path, slowest) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    eprintln!("cannot read trace {}: {e}", old_path.display());
+                    return ExitCode::from(2);
+                }
+            };
+            let cmp = report::compare(&old_report, &new_report);
+            if json {
+                println!(
+                    "{}",
+                    report::render_comparison_json(
+                        &cmp,
+                        &old_path.display().to_string(),
+                        &path.display().to_string()
+                    )
+                );
+            } else {
+                print!(
+                    "{}",
+                    report::render_comparison(
+                        &cmp,
+                        &old_path.display().to_string(),
+                        &path.display().to_string()
+                    )
+                );
+            }
+            ExitCode::SUCCESS
         }
     }
 }

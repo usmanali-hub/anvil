@@ -50,9 +50,17 @@
 //!    alone and actually running the same plan. The dry-run
 //!    rows are per-call means over batches of calls, wall and
 //!    process CPU; the run row is single executions.
+//! 9. Report: summarizing a generated 10,000-step trace (mixed
+//!    tools, statuses, and retried steps) and rendering it,
+//!    rendering it as JSON, and comparing two such traces,
+//!    per-call means over batches, wall and process CPU. The
+//!    baseline a caller would otherwise write — a Python script
+//!    aggregating the same trace file — is measured outside
+//!    this binary and quoted in the README.
 
 use anvil::plan::Plan;
 use anvil::policy::Policy;
+use anvil::report::{compare, render, render_comparison, render_json, summarize};
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
 use anvil::validate::{validate_plan, validate_plan_text};
@@ -846,6 +854,105 @@ fn bench_validate() {
     );
 }
 
+/// A generated trace of `steps` lines: five tools rotating,
+/// mostly ok with a deterministic scatter of failed, denied,
+/// timeout, and skipped steps, and every fiftieth step retried
+/// twice. Latencies come from a fixed LCG scaled by `scale`, so
+/// two traces with different seeds/scales differ the way two
+/// runs of one plan differ.
+fn bench_trace(steps: usize, seed: u64, scale: f64) -> String {
+    let tools = ["read_file", "write_file", "list_dir", "search_text", "run_command"];
+    let mut state = seed;
+    let mut next = move || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 33) as u32
+    };
+    let mut out = String::with_capacity(steps * 160);
+    for i in 0..steps {
+        let tool = tools[i % tools.len()];
+        let status = match next() % 100 {
+            0..=89 => "ok",
+            90..=93 => "failed",
+            94..=96 => "denied",
+            97..=98 => "timeout",
+            _ => "skipped_dependency",
+        };
+        let latency = (next() % 1000) as f64 / 10.0 * scale;
+        let attempts = if i % 50 == 0 {
+            r#","attempts":[{"attempt":1,"status":"failed","latency_ms":5.0,"backoff_ms":50},{"attempt":2,"status":"failed","latency_ms":5.0,"backoff_ms":100},{"attempt":3,"status":"ok","latency_ms":5.0}]"#
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "{{\"run_id\":\"run-bench\",\"step\":{i},\"tool\":\"{tool}\",\"permission\":\"read_only\",\"args_hash\":\"0123456789abcdef\",\"status\":\"{status}\",\"latency_ms\":{latency:.2}{attempts}}}\n"
+        ));
+    }
+    out
+}
+
+fn bench_report() {
+    let steps = 10_000;
+    let old_text = bench_trace(steps, 0x5eed_0001, 1.0);
+    let new_text = bench_trace(steps, 0x5eed_0002, 1.1);
+
+    // Warm summaries prove the shape being measured: every step
+    // counted, retries aggregated.
+    let warm = summarize(&new_text, 5);
+    assert_eq!(warm.total_steps, steps);
+    assert_eq!(warm.by_tool.len(), 5);
+    assert_eq!(warm.total_retries, steps / 50 * 2);
+
+    // Three sides, interleaved with rotating order as in the
+    // validation section: summarize + text render (the CLI
+    // report path minus file IO), summarize + JSON render, and
+    // summarize both traces + compare + render (the --compare
+    // path). Batches of calls, wall and process CPU; CPU is
+    // the comparable number on this shared VM.
+    let batch = 20;
+    let samples = 21;
+    let sides: [&dyn Fn() -> usize; 3] = [
+        &|| render(&summarize(&new_text, 5), "trace.jsonl").len(),
+        &|| render_json(&summarize(&new_text, 5), "trace.jsonl").len(),
+        &|| {
+            let cmp = compare(&summarize(&old_text, 5), &summarize(&new_text, 5));
+            render_comparison(&cmp, "old.jsonl", "new.jsonl").len()
+        },
+    ];
+    let mut wall_ms: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut cpu_ms: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for sample in 0..samples {
+        for slot in 0..3 {
+            let side = (sample + slot) % 3;
+            let started = Instant::now();
+            let cpu_started = cpu_now_ms();
+            let mut total = 0usize;
+            for _ in 0..batch {
+                total += std::hint::black_box(sides[side]());
+            }
+            cpu_ms[side].push((cpu_now_ms() - cpu_started) / batch as f64);
+            wall_ms[side].push(started.elapsed().as_secs_f64() * 1000.0 / batch as f64);
+            assert!(total > 0);
+        }
+    }
+    let labels = [
+        "summarize + render (one trace)",
+        "summarize + render JSON (one trace)",
+        "summarize x2 + compare + render",
+    ];
+    println!(
+        "\nreport, {steps}-step trace (5 tools, mixed statuses, {} retried steps), per call over {samples} batches of {batch}, interleaved",
+        steps / 50
+    );
+    for side in 0..3 {
+        let (wmean, _wp50, wp95) = stats(wall_ms[side].clone());
+        let (cmean, _cp50, cp95) = stats(cpu_ms[side].clone());
+        println!(
+            "{:<38} wall mean {wmean:>8.3} ms   p95 {wp95:>8.3} ms   CPU mean {cmean:>8.3} ms   p95 {cp95:>8.3} ms",
+            labels[side]
+        );
+    }
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -884,5 +991,8 @@ fn main() {
     }
     if want("validate") {
         bench_validate();
+    }
+    if want("report") {
+        bench_report();
     }
 }

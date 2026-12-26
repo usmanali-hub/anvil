@@ -27,7 +27,12 @@
 //! errors, unknown tools, steps the policy would deny,
 //! workspace-escaping literal paths, and values the policy
 //! would clamp are reported without executing any step or
-//! creating any file.
+//! creating any file. The trace itself reads back with
+//! `report::summarize` (`anvil report`): per-tool outcome counts
+//! and latency aggregates, slowest steps with their share of the
+//! total step latency, retry and backoff totals, a JSON form, and
+//! `report::compare` diffing a new trace against an old one
+//! (per-status and per-tool deltas, new minus old).
 
 pub mod plan;
 pub mod policy;
@@ -41,6 +46,7 @@ pub mod trace;
 pub mod validate;
 
 pub use plan::{Plan, PlanError, ToolCall};
+pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
 pub use policy::{Permission, Policy};
 pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};

@@ -1,12 +1,27 @@
 //! Trace summarization for `anvil report <trace.jsonl>`.
 //!
 //! Reads the JSONL trace the runtime writes and produces a plain-text
-//! summary: steps by status, per-tool latency percentiles, the slowest
-//! steps, denied steps with their reasons, and retried steps with
-//! their attempt outcomes. Malformed lines are counted and named,
-//! never silently dropped.
+//! summary: steps by status, per-tool outcome counts (ok, denied,
+//! failed, timeout, skipped, unknown tool, other) and latency
+//! aggregates (total, share of total step latency, mean, p50, p95,
+//! p99, max), the slowest steps with their share of the total,
+//! denied steps with their reasons, and retried steps with their
+//! attempt outcomes and the backoff slept. Malformed lines are
+//! counted and named, never silently dropped. The same report
+//! renders as JSON (`anvil report --json`) for a caller gating on
+//! it, and two reports compare (`anvil report <new> --compare
+//! <old>`): per-status and per-tool deltas, tools present in only
+//! one trace, and the slowest step of each, so a regression between
+//! two runs is a number, not an eyeball.
+//!
+//! Latencies here are step latencies summed from the trace. A
+//! parallel run's wall clock is smaller than that sum (steps
+//! overlap), and the trace carries no timestamps, so no wall-clock
+//! figure is invented: totals and shares are of summed step
+//! latency, and the render says so.
 
 use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -55,19 +70,71 @@ pub struct TraceLine {
     pub detail: Option<String>,
 }
 
+/// Per-tool aggregates over every step that named the tool,
+/// whatever its outcome. Outcome counts split `count` by final
+/// status; a status this runtime does not produce lands in
+/// `other`, counted, never dropped. Latency aggregates cover all
+/// of the tool's steps (a denied or skipped step contributes its
+/// recorded latency, normally 0), so `total_ms` summed over tools
+/// is the report's total step latency. `retries` counts extra
+/// attempts beyond the first, `backoff_ms` the delay slept
+/// between attempts.
 #[derive(Debug, Clone, Default)]
 pub struct ToolLatency {
     pub count: usize,
+    pub ok: usize,
+    pub denied: usize,
+    pub failed: usize,
+    pub timeout: usize,
+    pub skipped: usize,
+    pub unknown_tool: usize,
+    pub other: usize,
+    pub total_ms: f64,
     pub mean_ms: f64,
     pub p50_ms: f64,
     pub p95_ms: f64,
+    pub p99_ms: f64,
     pub max_ms: f64,
+    /// Steps of this tool that took more than one attempt.
+    pub retried_steps: usize,
+    /// Extra attempts beyond the first, summed over the tool.
+    pub retries: usize,
+    /// Backoff slept between attempts, summed over the tool.
+    pub backoff_ms: u64,
+}
+
+impl ToolLatency {
+    /// Fraction of the tool's steps that ended `ok`, 0.0 to 1.0.
+    /// Denied and skipped steps count against it: they are steps
+    /// the plan asked for that produced no result. A tool with no
+    /// steps (only possible in a comparison) rates 0.0.
+    pub fn ok_rate(&self) -> f64 {
+        if self.count == 0 {
+            0.0
+        } else {
+            self.ok as f64 / self.count as f64
+        }
+    }
+
+    /// This tool's share of a total step latency, as a percent.
+    /// Zero when the total is zero, rather than a NaN.
+    pub fn share_pct(&self, total_ms: f64) -> f64 {
+        if total_ms <= 0.0 {
+            0.0
+        } else {
+            self.total_ms / total_ms * 100.0
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Report {
     pub total_steps: usize,
     pub malformed_lines: Vec<usize>,
+    /// Distinct run ids in first-seen order, empty ids omitted.
+    /// One run's trace has one; an appended trace file has more,
+    /// and the report names them instead of pretending otherwise.
+    pub run_ids: Vec<String>,
     pub by_status: BTreeMap<String, usize>,
     pub by_tool: BTreeMap<String, ToolLatency>,
     pub slowest: Vec<TraceLine>,
@@ -77,6 +144,10 @@ pub struct Report {
     pub fed_by: Vec<TraceLine>,
     /// Steps that took more than one attempt, in trace order.
     pub retried: Vec<TraceLine>,
+    /// Extra attempts beyond the first, summed over all steps.
+    pub total_retries: usize,
+    /// Backoff slept between attempts, summed over all steps.
+    pub total_backoff_ms: u64,
     pub total_latency_ms: f64,
 }
 
@@ -104,18 +175,47 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         }
     }
 
+    let mut run_ids: Vec<String> = Vec::new();
     let mut by_status: BTreeMap<String, usize> = BTreeMap::new();
     let mut latencies: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut by_tool: BTreeMap<String, ToolLatency> = BTreeMap::new();
     let mut denied = Vec::new();
     let mut timed_out = Vec::new();
     let mut skipped = Vec::new();
     let mut fed_by = Vec::new();
     let mut retried = Vec::new();
+    let mut total_retries = 0usize;
+    let mut total_backoff_ms = 0u64;
     let mut total_latency_ms = 0.0;
     for rec in &records {
+        if !rec.run_id.is_empty() && !run_ids.contains(&rec.run_id) {
+            run_ids.push(rec.run_id.clone());
+        }
         *by_status.entry(rec.status.clone()).or_insert(0) += 1;
         latencies.entry(rec.tool.clone()).or_default().push(rec.latency_ms);
         total_latency_ms += rec.latency_ms;
+
+        let tool = by_tool.entry(rec.tool.clone()).or_default();
+        tool.count += 1;
+        tool.total_ms += rec.latency_ms;
+        match rec.status.as_str() {
+            "ok" => tool.ok += 1,
+            "denied" => tool.denied += 1,
+            "failed" => tool.failed += 1,
+            "timeout" => tool.timeout += 1,
+            "skipped_dependency" => tool.skipped += 1,
+            "unknown_tool" => tool.unknown_tool += 1,
+            _ => tool.other += 1,
+        }
+        if rec.attempts.len() > 1 {
+            tool.retried_steps += 1;
+            tool.retries += rec.attempts.len() - 1;
+            total_retries += rec.attempts.len() - 1;
+        }
+        let backoff: u64 = rec.attempts.iter().map(|a| a.backoff_ms).sum();
+        tool.backoff_ms += backoff;
+        total_backoff_ms += backoff;
+
         if !rec.resolved_from.is_empty() {
             fed_by.push(rec.clone());
         }
@@ -130,27 +230,23 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         }
     }
 
-    let mut by_tool: BTreeMap<String, ToolLatency> = BTreeMap::new();
     for (tool, mut lats) in latencies {
         lats.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let count = lats.len();
-        let mean = if count == 0 {
+        let agg = by_tool.entry(tool).or_default();
+        agg.mean_ms = if count == 0 {
             0.0
         } else {
             lats.iter().sum::<f64>() / count as f64
         };
-        by_tool.insert(
-            tool,
-            ToolLatency {
-                count,
-                mean_ms: mean,
-                p50_ms: percentile(&lats, 50.0),
-                p95_ms: percentile(&lats, 95.0),
-                max_ms: lats.last().copied().unwrap_or(0.0),
-            },
-        );
+        agg.p50_ms = percentile(&lats, 50.0);
+        agg.p95_ms = percentile(&lats, 95.0);
+        agg.p99_ms = percentile(&lats, 99.0);
+        agg.max_ms = lats.last().copied().unwrap_or(0.0);
     }
 
+    // Stable sort: steps of equal latency keep trace order, so
+    // the slowest list is deterministic on ties.
     let mut slowest = records.clone();
     slowest.sort_by(|a, b| {
         b.latency_ms
@@ -162,6 +258,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     Report {
         total_steps: records.len(),
         malformed_lines,
+        run_ids,
         by_status,
         by_tool,
         slowest,
@@ -170,6 +267,8 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         skipped,
         fed_by,
         retried,
+        total_retries,
+        total_backoff_ms,
         total_latency_ms,
     }
 }
@@ -188,6 +287,9 @@ pub fn render(report: &Report, source: &str) -> String {
         "{} steps, {:.2} ms total step latency",
         report.total_steps, report.total_latency_ms
     );
+    if !report.run_ids.is_empty() {
+        let _ = writeln!(out, "run ids: {}", report.run_ids.join(", "));
+    }
     if !report.malformed_lines.is_empty() {
         let lines: Vec<String> = report.malformed_lines.iter().map(|n| n.to_string()).collect();
         let _ = writeln!(
@@ -195,6 +297,15 @@ pub fn render(report: &Report, source: &str) -> String {
             "malformed lines skipped: {} (lines {})",
             report.malformed_lines.len(),
             lines.join(", ")
+        );
+    }
+    if report.total_retries > 0 {
+        let _ = writeln!(
+            out,
+            "retries: {} extra attempt(s) across {} step(s), {} ms backoff slept",
+            report.total_retries,
+            report.retried.len(),
+            report.total_backoff_ms
         );
     }
 
@@ -206,17 +317,42 @@ pub fn render(report: &Report, source: &str) -> String {
         let _ = writeln!(out, "  {status:<14} {count}");
     }
 
+    let _ = writeln!(out, "\nper-tool outcomes:");
+    let _ = writeln!(
+        out,
+        "  {:<14} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>7}",
+        "tool", "count", "ok", "denied", "failed", "timeout", "skipped", "retries", "ok %",
+        "share %"
+    );
+    for (tool, agg) in &report.by_tool {
+        let _ = writeln!(
+            out,
+            "  {:<14} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7.1} {:>7.1}",
+            tool,
+            agg.count,
+            agg.ok,
+            agg.denied,
+            agg.failed,
+            agg.timeout,
+            agg.skipped,
+            agg.retries,
+            agg.ok_rate() * 100.0,
+            agg.share_pct(report.total_latency_ms)
+        );
+    }
+
     let _ = writeln!(out, "\nper-tool latency (ms):");
     let _ = writeln!(
         out,
-        "  {:<14} {:>6} {:>10} {:>10} {:>10} {:>10}",
-        "tool", "count", "mean", "p50", "p95", "max"
+        "  {:<14} {:>6} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}",
+        "tool", "count", "total", "mean", "p50", "p95", "p99", "max"
     );
     for (tool, lat) in &report.by_tool {
         let _ = writeln!(
             out,
-            "  {:<14} {:>6} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
-            tool, lat.count, lat.mean_ms, lat.p50_ms, lat.p95_ms, lat.max_ms
+            "  {:<14} {:>6} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>10.2}",
+            tool, lat.count, lat.total_ms, lat.mean_ms, lat.p50_ms, lat.p95_ms, lat.p99_ms,
+            lat.max_ms
         );
     }
 
@@ -225,10 +361,15 @@ pub fn render(report: &Report, source: &str) -> String {
         let _ = writeln!(out, "  (none)");
     }
     for rec in &report.slowest {
+        let share = if report.total_latency_ms > 0.0 {
+            rec.latency_ms / report.total_latency_ms * 100.0
+        } else {
+            0.0
+        };
         let _ = writeln!(
             out,
-            "  step {:<4} {:<14} {:<12} {:>10.2} ms",
-            rec.step, rec.tool, rec.status, rec.latency_ms
+            "  step {:<4} {:<14} {:<12} {:>10.2} ms  {:>5.1}% of total",
+            rec.step, rec.tool, rec.status, rec.latency_ms, share
         );
     }
 
@@ -313,4 +454,392 @@ pub fn render(report: &Report, source: &str) -> String {
         }
     }
     out
+}
+
+fn tool_json(agg: &ToolLatency, total_ms: f64) -> Value {
+    json!({
+        "count": agg.count,
+        "ok": agg.ok,
+        "denied": agg.denied,
+        "failed": agg.failed,
+        "timeout": agg.timeout,
+        "skipped": agg.skipped,
+        "unknown_tool": agg.unknown_tool,
+        "other": agg.other,
+        "ok_rate": agg.ok_rate(),
+        "total_ms": agg.total_ms,
+        "share_pct": agg.share_pct(total_ms),
+        "mean_ms": agg.mean_ms,
+        "p50_ms": agg.p50_ms,
+        "p95_ms": agg.p95_ms,
+        "p99_ms": agg.p99_ms,
+        "max_ms": agg.max_ms,
+        "retried_steps": agg.retried_steps,
+        "retries": agg.retries,
+        "backoff_ms": agg.backoff_ms,
+    })
+}
+
+fn report_json(report: &Report) -> Value {
+    let by_tool: serde_json::Map<String, Value> = report
+        .by_tool
+        .iter()
+        .map(|(tool, agg)| (tool.clone(), tool_json(agg, report.total_latency_ms)))
+        .collect();
+    let slowest: Vec<Value> = report
+        .slowest
+        .iter()
+        .map(|rec| {
+            json!({
+                "step": rec.step,
+                "id": rec.id,
+                "tool": rec.tool,
+                "status": rec.status,
+                "latency_ms": rec.latency_ms,
+                "share_pct": if report.total_latency_ms > 0.0 {
+                    rec.latency_ms / report.total_latency_ms * 100.0
+                } else {
+                    0.0
+                },
+            })
+        })
+        .collect();
+    json!({
+        "total_steps": report.total_steps,
+        "run_ids": report.run_ids,
+        "malformed_lines": report.malformed_lines,
+        "total_latency_ms": report.total_latency_ms,
+        "total_retries": report.total_retries,
+        "total_backoff_ms": report.total_backoff_ms,
+        "retried_steps": report.retried.len(),
+        "by_status": report.by_status,
+        "by_tool": by_tool,
+        "slowest": slowest,
+    })
+}
+
+/// The report as JSON, for a caller gating on it (`anvil report
+/// --json`). Same numbers as the text render, machine-readable.
+pub fn render_json(report: &Report, source: &str) -> String {
+    let mut value = report_json(report);
+    value["source"] = json!(source);
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// One status's counts in the two compared traces. Deltas are
+/// new minus old throughout the comparison.
+#[derive(Debug, Clone)]
+pub struct StatusDelta {
+    pub status: String,
+    pub old: usize,
+    pub new: usize,
+    pub delta: i64,
+}
+
+/// One tool's aggregates in the two compared traces, with the
+/// deltas a regression check reads. Percent deltas are `None`
+/// when the old value is zero and the new is not: a percent of
+/// nothing is not a number, and the render says so instead of
+/// printing an infinity.
+#[derive(Debug, Clone)]
+pub struct ToolDelta {
+    pub tool: String,
+    pub old: ToolLatency,
+    pub new: ToolLatency,
+    pub count_delta: i64,
+    pub ok_delta: i64,
+    pub failed_delta: i64,
+    pub denied_delta: i64,
+    pub timeout_delta: i64,
+    pub skipped_delta: i64,
+    pub retries_delta: i64,
+    pub total_ms_delta: f64,
+    pub mean_ms_delta: f64,
+    pub mean_pct_delta: Option<f64>,
+    pub p95_ms_delta: f64,
+    pub p95_pct_delta: Option<f64>,
+}
+
+/// Two trace reports compared: `new` against `old`, every delta
+/// new minus old. Tools present in only one trace still get a
+/// delta row (the absent side zero) and are also named in
+/// `only_in_old` / `only_in_new`, because a tool appearing or
+/// vanishing is itself the finding.
+#[derive(Debug, Clone)]
+pub struct Comparison {
+    pub old: Report,
+    pub new: Report,
+    pub by_status: Vec<StatusDelta>,
+    pub by_tool: Vec<ToolDelta>,
+    pub only_in_old: Vec<String>,
+    pub only_in_new: Vec<String>,
+}
+
+fn pct_delta(old: f64, new: f64) -> Option<f64> {
+    if old == 0.0 {
+        if new == 0.0 {
+            Some(0.0)
+        } else {
+            None
+        }
+    } else {
+        Some((new - old) / old * 100.0)
+    }
+}
+
+fn count_delta(old: usize, new: usize) -> i64 {
+    new as i64 - old as i64
+}
+
+/// Compare a new trace report against an old one. Pure: both
+/// reports are already summarized, so comparing costs no re-read.
+pub fn compare(old: &Report, new: &Report) -> Comparison {
+    let mut statuses: Vec<String> = old.by_status.keys().cloned().collect();
+    for status in new.by_status.keys() {
+        if !statuses.contains(status) {
+            statuses.push(status.clone());
+        }
+    }
+    statuses.sort();
+    let by_status = statuses
+        .into_iter()
+        .map(|status| {
+            let o = old.by_status.get(&status).copied().unwrap_or(0);
+            let n = new.by_status.get(&status).copied().unwrap_or(0);
+            StatusDelta {
+                status,
+                old: o,
+                new: n,
+                delta: count_delta(o, n),
+            }
+        })
+        .collect();
+
+    let only_in_old: Vec<String> = old
+        .by_tool
+        .keys()
+        .filter(|t| !new.by_tool.contains_key(*t))
+        .cloned()
+        .collect();
+    let only_in_new: Vec<String> = new
+        .by_tool
+        .keys()
+        .filter(|t| !old.by_tool.contains_key(*t))
+        .cloned()
+        .collect();
+
+    let mut tools: Vec<String> = old.by_tool.keys().cloned().collect();
+    for tool in new.by_tool.keys() {
+        if !tools.contains(tool) {
+            tools.push(tool.clone());
+        }
+    }
+    tools.sort();
+    let zero = ToolLatency::default();
+    let by_tool = tools
+        .into_iter()
+        .map(|tool| {
+            let o = old.by_tool.get(&tool).unwrap_or(&zero).clone();
+            let n = new.by_tool.get(&tool).unwrap_or(&zero).clone();
+            ToolDelta {
+                tool,
+                count_delta: count_delta(o.count, n.count),
+                ok_delta: count_delta(o.ok, n.ok),
+                failed_delta: count_delta(o.failed, n.failed),
+                denied_delta: count_delta(o.denied, n.denied),
+                timeout_delta: count_delta(o.timeout, n.timeout),
+                skipped_delta: count_delta(o.skipped, n.skipped),
+                retries_delta: count_delta(o.retries, n.retries),
+                total_ms_delta: n.total_ms - o.total_ms,
+                mean_ms_delta: n.mean_ms - o.mean_ms,
+                mean_pct_delta: pct_delta(o.mean_ms, n.mean_ms),
+                p95_ms_delta: n.p95_ms - o.p95_ms,
+                p95_pct_delta: pct_delta(o.p95_ms, n.p95_ms),
+                old: o,
+                new: n,
+            }
+        })
+        .collect();
+
+    Comparison {
+        old: old.clone(),
+        new: new.clone(),
+        by_status,
+        by_tool,
+        only_in_old,
+        only_in_new,
+    }
+}
+
+fn signed_i(delta: i64) -> String {
+    format!("{delta:+}")
+}
+
+fn signed_f(delta: f64) -> String {
+    format!("{delta:+.2}")
+}
+
+fn signed_pct(pct: Option<f64>) -> String {
+    match pct {
+        Some(p) => format!("{p:+.1}%"),
+        None => "n/a (was 0)".to_string(),
+    }
+}
+
+/// Render a comparison as plain text. Every delta is new minus
+/// old, and the header says which trace is which, so the signs
+/// cannot be read backwards.
+pub fn render_comparison(cmp: &Comparison, old_source: &str, new_source: &str) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "anvil trace comparison: {new_source} (new) vs {old_source} (old)");
+    let _ = writeln!(
+        out,
+        "steps: {} -> {} ({})",
+        cmp.old.total_steps,
+        cmp.new.total_steps,
+        signed_i(count_delta(cmp.old.total_steps, cmp.new.total_steps))
+    );
+    let _ = writeln!(
+        out,
+        "total step latency: {:.2} ms -> {:.2} ms ({} ms, {})",
+        cmp.old.total_latency_ms,
+        cmp.new.total_latency_ms,
+        signed_f(cmp.new.total_latency_ms - cmp.old.total_latency_ms),
+        signed_pct(pct_delta(cmp.old.total_latency_ms, cmp.new.total_latency_ms))
+    );
+    let _ = writeln!(
+        out,
+        "retries: {} -> {} ({}), backoff {} ms -> {} ms",
+        cmp.old.total_retries,
+        cmp.new.total_retries,
+        signed_i(count_delta(cmp.old.total_retries, cmp.new.total_retries)),
+        cmp.old.total_backoff_ms,
+        cmp.new.total_backoff_ms
+    );
+    if !cmp.old.malformed_lines.is_empty() || !cmp.new.malformed_lines.is_empty() {
+        let _ = writeln!(
+            out,
+            "malformed lines: {} (old) -> {} (new)",
+            cmp.old.malformed_lines.len(),
+            cmp.new.malformed_lines.len()
+        );
+    }
+
+    let _ = writeln!(out, "\nsteps by status (old -> new):");
+    if cmp.by_status.is_empty() {
+        let _ = writeln!(out, "  (none)");
+    }
+    for d in &cmp.by_status {
+        let _ = writeln!(
+            out,
+            "  {:<14} {} -> {} ({})",
+            d.status,
+            d.old,
+            d.new,
+            signed_i(d.delta)
+        );
+    }
+
+    let _ = writeln!(out, "\nper-tool deltas (new - old):");
+    let _ = writeln!(
+        out,
+        "  {:<14} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>11} {:>11} {:>11}",
+        "tool", "count", "ok", "denied", "failed", "timeout", "skipped", "retries", "total ms",
+        "mean ms", "p95 ms"
+    );
+    for d in &cmp.by_tool {
+        let _ = writeln!(
+            out,
+            "  {:<14} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7} {:>11} {:>11} {:>11}",
+            d.tool,
+            signed_i(d.count_delta),
+            signed_i(d.ok_delta),
+            signed_i(d.denied_delta),
+            signed_i(d.failed_delta),
+            signed_i(d.timeout_delta),
+            signed_i(d.skipped_delta),
+            signed_i(d.retries_delta),
+            signed_f(d.total_ms_delta),
+            signed_f(d.mean_ms_delta),
+            signed_f(d.p95_ms_delta)
+        );
+        let _ = writeln!(
+            out,
+            "  {:<14} mean {:.2} -> {:.2} ms ({}), p95 {:.2} -> {:.2} ms ({})",
+            "",
+            d.old.mean_ms,
+            d.new.mean_ms,
+            signed_pct(d.mean_pct_delta),
+            d.old.p95_ms,
+            d.new.p95_ms,
+            signed_pct(d.p95_pct_delta)
+        );
+    }
+    if !cmp.only_in_new.is_empty() {
+        let _ = writeln!(out, "\ntools only in new: {}", cmp.only_in_new.join(", "));
+    }
+    if !cmp.only_in_old.is_empty() {
+        let _ = writeln!(out, "tools only in old: {}", cmp.only_in_old.join(", "));
+    }
+
+    let slowest = |report: &Report| match report.slowest.first() {
+        Some(rec) => format!(
+            "step {} {} {} {:.2} ms",
+            rec.step, rec.tool, rec.status, rec.latency_ms
+        ),
+        None => "(none)".to_string(),
+    };
+    let _ = writeln!(out, "\nslowest step (old): {}", slowest(&cmp.old));
+    let _ = writeln!(out, "slowest step (new): {}", slowest(&cmp.new));
+    out
+}
+
+/// The comparison as JSON (`anvil report <new> --compare <old>
+/// --json`): both reports in full, plus the delta rows, so a CI
+/// gate can fail on a p95 regression without parsing text.
+pub fn render_comparison_json(cmp: &Comparison, old_source: &str, new_source: &str) -> String {
+    let by_tool: Vec<Value> = cmp
+        .by_tool
+        .iter()
+        .map(|d| {
+            json!({
+                "tool": d.tool,
+                "count_delta": d.count_delta,
+                "ok_delta": d.ok_delta,
+                "denied_delta": d.denied_delta,
+                "failed_delta": d.failed_delta,
+                "timeout_delta": d.timeout_delta,
+                "skipped_delta": d.skipped_delta,
+                "retries_delta": d.retries_delta,
+                "total_ms_delta": d.total_ms_delta,
+                "mean_ms_delta": d.mean_ms_delta,
+                "mean_pct_delta": d.mean_pct_delta,
+                "p95_ms_delta": d.p95_ms_delta,
+                "p95_pct_delta": d.p95_pct_delta,
+            })
+        })
+        .collect();
+    let by_status: Vec<Value> = cmp
+        .by_status
+        .iter()
+        .map(|d| {
+            json!({
+                "status": d.status,
+                "old": d.old,
+                "new": d.new,
+                "delta": d.delta,
+            })
+        })
+        .collect();
+    let value = json!({
+        "old_source": old_source,
+        "new_source": new_source,
+        "old": report_json(&cmp.old),
+        "new": report_json(&cmp.new),
+        "by_status": by_status,
+        "by_tool": by_tool,
+        "only_in_old": cmp.only_in_old,
+        "only_in_new": cmp.only_in_new,
+    });
+    serde_json::to_string_pretty(&value).unwrap_or_default()
 }
