@@ -57,13 +57,21 @@
 //!    baseline a caller would otherwise write — a Python script
 //!    aggregating the same trace file — is measured outside
 //!    this binary and quoted in the README.
+//! 10. Output cap: holding a 10 MiB tool output to the default
+//!    `max_output_bytes` cap against the no-cap (`0`) baseline,
+//!    per-call means over interleaved batches, wall and
+//!    process CPU. Both sides clone the input and measure it
+//!    (the trace records sizes either way), so the difference
+//!    is the truncation work itself.
 
+use anvil::output::cap_output;
 use anvil::plan::Plan;
 use anvil::policy::Policy;
 use anvil::report::{compare, render, render_comparison, render_json, summarize};
 use anvil::runtime::Runtime;
 use anvil::tools::builtin_tools;
 use anvil::validate::{validate_plan, validate_plan_text};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -953,6 +961,74 @@ fn bench_report() {
     }
 }
 
+fn bench_output() {
+    // A read_file-shaped output with a 10 MiB content string.
+    let content = "x".repeat(10 * 1024 * 1024);
+    let input: Value = json!({
+        "path": "big.log",
+        "bytes": content.len(),
+        "content": content,
+    });
+
+    // Warm calls prove the shape being measured: capped stores
+    // at most the cap with the marker, uncapped stores whole.
+    let (stored, info) = cap_output(input.clone(), 65536);
+    assert!(info.truncated);
+    assert!(info.stored_bytes <= 65536);
+    assert!(stored["content"].as_str().unwrap().contains("output truncated"));
+    let (_, info) = cap_output(input.clone(), 0);
+    assert!(!info.truncated);
+    assert_eq!(info.stored_bytes, info.original_bytes);
+    assert!(info.original_bytes > 10 * 1024 * 1024);
+
+    // Two sides, interleaved with rotating order as in the
+    // report section. Each call clones the 10 MiB input first
+    // (cap_output consumes its value) and measures it, on both
+    // sides, so the clone and the size scan are in both rows
+    // and the difference is the truncation: finding the water
+    // level, cutting the string, and re-measuring the stored
+    // value. Batches of calls, wall and process CPU; CPU is
+    // the comparable number on this shared VM.
+    let batch = 5;
+    let samples = 21;
+    let caps = [65536usize, 0usize];
+    let mut wall_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    let mut cpu_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for sample in 0..samples {
+        for slot in 0..2 {
+            let side = (sample + slot) % 2;
+            let started = Instant::now();
+            let cpu_started = cpu_now_ms();
+            let mut total = 0usize;
+            for _ in 0..batch {
+                let (_, info) = cap_output(
+                    std::hint::black_box(input.clone()),
+                    caps[side],
+                );
+                total += info.stored_bytes;
+            }
+            cpu_ms[side].push((cpu_now_ms() - cpu_started) / batch as f64);
+            wall_ms[side].push(started.elapsed().as_secs_f64() * 1000.0 / batch as f64);
+            assert!(total > 0);
+        }
+    }
+    let labels = [
+        "cap 65536 (truncated)",
+        "cap 0, no cap (baseline)",
+    ];
+    println!(
+        "\noutput cap, 10 MiB content string, per call over {samples} batches of {batch}, interleaved, clone + measure included both sides"
+    );
+    for side in 0..2 {
+        let (wmean, _wp50, wp95) = stats(wall_ms[side].clone());
+        let (cmean, _cp50, cp95) = stats(cpu_ms[side].clone());
+        println!(
+            "{:<38} wall mean {wmean:>8.3} ms   p95 {wp95:>8.3} ms   CPU mean {cmean:>8.3} ms   p95 {cp95:>8.3} ms",
+            labels[side]
+        );
+    }
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -994,5 +1070,8 @@ fn main() {
     }
     if want("report") {
         bench_report();
+    }
+    if want("output") {
+        bench_output();
     }
 }

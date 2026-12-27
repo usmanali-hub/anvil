@@ -1,0 +1,1 @@
+{"name":"output-demo","steps":[{"args":{"command":"head -c 5000 /dev/zero | tr '\\0' x"},"id":"generate","max_output_bytes":300,"tool":"run_command"},{"args":{"content":"{{steps.generate.output.stdout}}","path":"notes/captured.txt"},"depends_on":["generate"],"id":"save","tool":"write_file"}]}

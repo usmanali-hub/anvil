@@ -32,8 +32,17 @@
 //! and latency aggregates, slowest steps with their share of the
 //! total step latency, retry and backoff totals, a JSON form, and
 //! `report::compare` diffing a new trace against an old one
-//! (per-status and per-tool deltas, new minus old).
+//! (per-status and per-tool deltas, new minus old). Stored
+//! tool output is held to the policy `max_output_bytes` cap
+//! (default 65536 bytes of compact JSON, `0` for no cap; a
+//! step may declare a smaller cap for itself, never a larger
+//! one): over-cap output is truncated structure-preservingly
+//! with a marker naming the original size and the cap,
+//! dependents referencing the step receive the truncated
+//! value, and the trace records the original size, the stored
+//! size, and whether it was cut.
 
+pub mod output;
 pub mod plan;
 pub mod policy;
 pub mod refs;
@@ -47,6 +56,7 @@ pub mod validate;
 
 pub use plan::{Plan, PlanError, ToolCall};
 pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
+pub use output::{cap_output, effective_cap, OutputInfo};
 pub use policy::{Permission, Policy};
 pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};

@@ -1,3 +1,4 @@
+use crate::output::{cap_output, effective_cap, OutputInfo};
 use crate::plan::{Plan, ToolCall};
 use crate::policy::Policy;
 use crate::refs::{resolve_references, ResolveError};
@@ -77,6 +78,24 @@ pub struct StepOutcome {
     /// the summary JSON; the trace is where it belongs.
     #[serde(skip)]
     pub args_hash: String,
+    /// Size accounting for `result`: its compact-JSON byte
+    /// length as the tool produced it, as stored after the
+    /// policy `max_output_bytes` cap, whether it was
+    /// truncated to fit, and the effective cap (`0` for no
+    /// cap). All four are present exactly when `result` is:
+    /// a step that produced no output (denied, skipped,
+    /// unknown tool, timeout) omits them. On a retried step
+    /// they describe the final attempt's output, the one
+    /// stored and passed to dependents; earlier attempts'
+    /// outputs were discarded with their failures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_original_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_stored_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_cap_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +123,12 @@ pub struct RunSummary {
     /// final status. A step counted here is also counted under
     /// its final status above; this is not a separate outcome.
     pub steps_retried: usize,
+    /// Steps whose stored output was truncated to fit the
+    /// effective `max_output_bytes` cap, whatever their final
+    /// status (a failed command's kept output counts too).
+    /// Also counted under their final status above; this is
+    /// not a separate outcome.
+    pub steps_truncated: usize,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
 }
@@ -184,6 +209,17 @@ impl Runtime {
     /// between them. Each attempt is recorded in the outcome and
     /// in the step's trace line.
     ///
+    /// Every output a tool produces — a success, or the kept
+    /// output of a failed command — is held to the effective
+    /// `max_output_bytes` cap (the policy cap, tightened by
+    /// any smaller step declaration, never widened; see
+    /// `output.rs`) before it is stored. The stored value is
+    /// what the summary carries and what result references
+    /// substitute into dependents, so a dependent receives the
+    /// truncated value, marker included, never the original.
+    /// The outcome and trace record the original and stored
+    /// sizes and whether the output was cut.
+    ///
     /// Either way the policy gate applies to every step before its
     /// tool runs, exactly as a sequential step.
     pub fn run_with_sink(
@@ -226,6 +262,10 @@ impl Runtime {
         let steps_failed =
             outcomes.len() - steps_ok - steps_denied - steps_timeout - steps_skipped;
         let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
+        let steps_truncated = outcomes
+            .iter()
+            .filter(|o| o.output_truncated == Some(true))
+            .count();
         RunSummary {
             run_id,
             plan_name: plan.name.clone(),
@@ -236,6 +276,7 @@ impl Runtime {
             steps_timeout,
             steps_skipped,
             steps_retried,
+            steps_truncated,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
         }
@@ -664,6 +705,13 @@ impl Runtime {
             // references could not be resolved) made no attempts.
             attempts: Vec::new(),
             args_hash,
+            // Filled in by `run_step_guarded` from the final
+            // attempt's output accounting; a step resolved
+            // without running produced no output.
+            output_original_bytes: None,
+            output_stored_bytes: None,
+            output_truncated: None,
+            output_cap_bytes: None,
             result,
             detail,
         }
@@ -693,6 +741,10 @@ impl Runtime {
             } else {
                 Vec::new()
             },
+            output_original_bytes: outcome.output_original_bytes,
+            output_stored_bytes: outcome.output_stored_bytes,
+            output_truncated: outcome.output_truncated,
+            output_cap_bytes: outcome.output_cap_bytes,
             detail: outcome.detail.clone(),
         }
     }
@@ -743,6 +795,7 @@ impl Runtime {
                 Err(_) => AttemptOutcome {
                     status: StepStatus::Failed,
                     result: None,
+                    output_info: None,
                     detail: Some(format!("tool '{}' panicked", call.tool)),
                     retryable: true,
                 },
@@ -778,6 +831,12 @@ impl Runtime {
             args_hash(args),
         );
         outcome.attempts = attempts;
+        if let Some(info) = final_attempt.output_info {
+            outcome.output_original_bytes = Some(info.original_bytes);
+            outcome.output_stored_bytes = Some(info.stored_bytes);
+            outcome.output_truncated = Some(info.truncated);
+            outcome.output_cap_bytes = Some(info.cap_bytes);
+        }
         outcome
     }
 
@@ -796,8 +855,26 @@ impl Runtime {
                     retryable: bool| AttemptOutcome {
             status,
             result,
+            output_info: None,
             detail,
             retryable,
+        };
+        // An output the tool produced, held to the effective
+        // cap before it is stored: the stored (possibly
+        // truncated) value is what dependents and the summary
+        // see, with the size accounting beside it.
+        let capped = |status: StepStatus,
+                      value: Value,
+                      detail: Option<String>,
+                      retryable: bool| {
+            let (stored, info) = cap_output(value, effective_cap(call, &self.policy));
+            AttemptOutcome {
+                status,
+                result: Some(stored),
+                output_info: Some(info),
+                detail,
+                retryable,
+            }
         };
 
         let tool = match self.registry.get(&call.tool) {
@@ -825,7 +902,7 @@ impl Runtime {
             );
         }
         match tool.run(args, &self.sandbox, &self.policy, call.timeout_ms) {
-            Ok(value) => done(StepStatus::Ok, Some(value), None, false),
+            Ok(value) => capped(StepStatus::Ok, value, None, false),
             Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m), false),
             Err(ToolError::BadArgs(m)) => done(
                 StepStatus::Failed,
@@ -833,9 +910,9 @@ impl Runtime {
                 Some(ToolError::BadArgs(m).to_string()),
                 false,
             ),
-            Err(ToolError::FailedWithOutput(m, value)) => done(
+            Err(ToolError::FailedWithOutput(m, value)) => capped(
                 StepStatus::Failed,
-                Some(value),
+                value,
                 Some(format!("failed: {m}")),
                 true,
             ),
@@ -852,6 +929,9 @@ impl Runtime {
 struct AttemptOutcome {
     status: StepStatus,
     result: Option<Value>,
+    /// Size accounting for `result` after the output cap,
+    /// present exactly when `result` is.
+    output_info: Option<OutputInfo>,
     detail: Option<String>,
     /// True only for a failure or a timeout: the outcomes a
     /// retry could plausibly change.

@@ -84,6 +84,20 @@ pub struct ToolCall {
     /// with no jitter.
     #[serde(default)]
     pub retry_backoff_ms: Option<u64>,
+    /// Optional cap on this step's stored tool output, in
+    /// bytes of compact JSON. The policy's `max_output_bytes`
+    /// is a hard ceiling: the effective cap is the smaller of
+    /// the two, so a step can ask to store less of its output
+    /// (a dependent only needs the head of a log) but never
+    /// more than the operator allows. Declaring `0` asks for
+    /// no cap and is clamped to the policy value; only the
+    /// operator can disable the cap, in the policy. Output
+    /// over the effective cap is truncated with a marker
+    /// naming the original size and the cap, and dependents
+    /// referencing this step receive the truncated value. See
+    /// `output.rs`.
+    #[serde(default)]
+    pub max_output_bytes: Option<usize>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or

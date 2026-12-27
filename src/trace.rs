@@ -42,9 +42,17 @@ fn is_zero_u64(value: &u64) -> bool {
 /// attempt with its number and outcome, so every attempt is in
 /// the trace while the line itself stays the step's final
 /// outcome; its `latency_ms` then covers all attempts and the
-/// backoff slept between them. All of these fields are omitted
+/// backoff slept between them. A step that produced an output
+/// also carries `output_original_bytes`,
+/// `output_stored_bytes`, `output_truncated`, and
+/// `output_cap_bytes` (the effective cap, `0` for no cap), so
+/// a scorer can see what the stored output cost and whether
+/// it was cut to fit the operator's limit; the output itself
+/// is never in the trace. All of these fields are omitted
 /// when absent, so traces of plans without dependencies,
-/// references, or retries keep their earlier shape exactly.
+/// references, or retries keep their earlier shape exactly,
+/// and a step that produced no output omits the output
+/// fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceRecord {
     pub run_id: String,
@@ -62,6 +70,14 @@ pub struct TraceRecord {
     pub resolved_from: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attempts: Vec<AttemptRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_original_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_stored_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_cap_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

@@ -313,8 +313,20 @@ fn run_cmd(args: &[String]) -> ExitCode {
         } else {
             String::new()
         };
+        // Likewise the truncation note: only a step whose
+        // stored output was cut to fit the cap carries it,
+        // with both sizes so the cut is never silent.
+        let truncated = if outcome.output_truncated == Some(true) {
+            format!(
+                "  (output truncated: {} -> {} bytes)",
+                outcome.output_original_bytes.unwrap_or(0),
+                outcome.output_stored_bytes.unwrap_or(0)
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "step {} {:<14} {:<12} {:>8.2} ms{}{}",
+            "step {} {:<14} {:<12} {:>8.2} ms{}{}{}",
             outcome.step,
             outcome.tool,
             outcome.status.as_str(),
@@ -324,12 +336,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
                 .as_ref()
                 .map(|d| format!("  ({d})"))
                 .unwrap_or_default(),
-            attempts
+            attempts,
+            truncated
         );
     }
-    // The skipped and retried counts appear only when a plan
-    // actually skipped or retried steps, so output for other
-    // plans is unchanged.
+    // The skipped, retried, and truncated counts appear only
+    // when a plan actually skipped, retried, or truncated
+    // steps, so output for other plans is unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
     } else {
@@ -340,8 +353,13 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         String::new()
     };
+    let truncated = if summary.steps_truncated > 0 {
+        format!(", {} truncated", summary.steps_truncated)
+    } else {
+        String::new()
+    };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -350,6 +368,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         summary.steps_timeout,
         skipped,
         retried,
+        truncated,
         summary.total_latency_ms
     );
     if summary.steps_failed > 0 || summary.steps_timeout > 0 {

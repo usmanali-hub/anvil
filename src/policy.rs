@@ -31,6 +31,12 @@ pub const DEFAULT_MAX_RETRIES_CAP: u32 = 3;
 /// milliseconds.
 pub const DEFAULT_MAX_BACKOFF_MS: u64 = 5000;
 
+/// Default cap on a step's stored tool output, in bytes of
+/// compact JSON. Matches the `output_cap_bytes` default so a
+/// default policy holds a command's stored result to roughly
+/// one stream's worth of capture.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 65536;
+
 /// Approval policy. ReadOnly tools always run. Write and Exec tools run only
 /// when the tool name is on the allow list for that level.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +81,19 @@ pub struct Policy {
     /// it. Default 5000. `0` makes every retry immediate.
     #[serde(default = "default_max_backoff_ms")]
     pub max_backoff_ms: u64,
+    /// Hard cap on a step's stored tool output, in bytes of
+    /// compact JSON, applied to every tool's result after it
+    /// returns (see `output.rs`). Default 65536. `0` means no
+    /// cap: an explicit operator opt-out, never something a
+    /// plan can ask for — a step may declare its own
+    /// `max_output_bytes` to tighten this limit for itself,
+    /// and any larger (or `0`) declaration is clamped to this
+    /// value. Distinct from `output_cap_bytes` above, which
+    /// caps each `run_command` stream at capture time; this
+    /// caps what is stored and passed to dependent steps,
+    /// whatever tool produced it.
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -97,6 +116,10 @@ fn default_max_backoff_ms() -> u64 {
     DEFAULT_MAX_BACKOFF_MS
 }
 
+fn default_max_output_bytes() -> usize {
+    DEFAULT_MAX_OUTPUT_BYTES
+}
+
 impl Default for Policy {
     fn default() -> Policy {
         Policy {
@@ -107,6 +130,7 @@ impl Default for Policy {
             max_workers: default_max_workers(),
             max_retries_cap: default_max_retries_cap(),
             max_backoff_ms: default_max_backoff_ms(),
+            max_output_bytes: default_max_output_bytes(),
         }
     }
 }
@@ -121,6 +145,7 @@ impl Policy {
             max_workers: default_max_workers(),
             max_retries_cap: default_max_retries_cap(),
             max_backoff_ms: default_max_backoff_ms(),
+            max_output_bytes: default_max_output_bytes(),
         }
     }
 
@@ -128,8 +153,9 @@ impl Policy {
     /// `Runtime::new`, so a zero pool width fails with a clear error
     /// however the policy was built. The retry caps need no check:
     /// `max_retries_cap: 0` (retries disabled) and
-    /// `max_backoff_ms: 0` (immediate retries) are both meaningful
-    /// operator settings, not errors.
+    /// `max_backoff_ms: 0` (immediate retries) and
+    /// `max_output_bytes: 0` (no stored-output cap) are both
+    /// meaningful operator settings, not errors.
     pub fn validate(&self) -> Result<(), String> {
         if self.max_workers == 0 {
             return Err(format!(

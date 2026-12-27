@@ -22,10 +22,19 @@
 //!   is worth a warning);
 //! - declared values the policy would clamp: `max_retries` above
 //!   `max_retries_cap`, a `retry_backoff_ms` base (or a later
-//!   exponential delay) above `max_backoff_ms`, and a
-//!   `run_command` `timeout_ms` above `command_timeout_ms`.
-//!   Clamps are warnings, not errors, matching the runtime: an
-//!   over-asking plan still runs, with the operator's budget.
+//!   exponential delay) above `max_backoff_ms`, a
+//!   `run_command` `timeout_ms` above `command_timeout_ms`,
+//!   and a step `max_output_bytes` above the policy cap (or
+//!   `0`, asking for no cap). Clamps are warnings, not errors,
+//!   matching the runtime: an over-asking plan still runs,
+//!   with the operator's budget;
+//! - literal content already over the output cap: a
+//!   `write_file` step whose literal `content` is larger than
+//!   the effective `max_output_bytes`. The write itself is
+//!   not capped (the cap limits stored tool output, not the
+//!   file), but reading that content back, or passing it to a
+//!   dependent by reference, would truncate it, and that is
+//!   knowable before anything runs.
 //!
 //! Errors are the findings that mean a step would not run as
 //! written (structural problems, unknown tools, predicted
@@ -50,6 +59,7 @@
 //! or a step timing out are all runtime outcomes, not
 //! validation findings.
 
+use crate::output::effective_cap;
 use crate::plan::Plan;
 use crate::policy::{Permission, Policy};
 use crate::refs::{collect_references, contains_reference};
@@ -121,6 +131,14 @@ pub enum IssueKind {
     /// A `run_command` `timeout_ms` exceeds the policy ceiling
     /// and would be clamped to it.
     TimeoutClamped,
+    /// A step `max_output_bytes` exceeds the policy cap (or
+    /// is `0`, asking for no cap) and would be clamped to it.
+    OutputCapClamped,
+    /// A literal `write_file` `content` is larger than the
+    /// effective output cap: the write writes it whole, but
+    /// reading it back or passing it by reference would
+    /// truncate it.
+    OutputTruncationLikely,
     /// Part of the plan cannot be checked statically: a value
     /// substituted from an earlier step's output, an absolute
     /// path with no workspace to check against, or symlink
@@ -142,6 +160,8 @@ impl IssueKind {
             IssueKind::BackoffClamped => "backoff_clamped",
             IssueKind::InertBackoff => "inert_backoff",
             IssueKind::TimeoutClamped => "timeout_clamped",
+            IssueKind::OutputCapClamped => "output_cap_clamped",
+            IssueKind::OutputTruncationLikely => "output_truncation_likely",
             IssueKind::Unverifiable => "unverifiable",
         }
     }
@@ -1029,6 +1049,72 @@ fn check_clamps(
             );
         }
         _ => {}
+    }
+    // A step may tighten the stored-output cap for itself but
+    // never widen it past policy, and `0` (asking for no cap)
+    // is an over-ask like any larger number: only the operator
+    // disables the cap, in the policy. Tightening under a
+    // policy cap, and any positive declaration under an
+    // uncapped (`0`) policy, runs as declared and is not
+    // reported.
+    if let Some(declared) = step.max_output_bytes {
+        if policy.max_output_bytes > 0
+            && (declared == 0 || declared > policy.max_output_bytes)
+        {
+            let asked = if declared == 0 {
+                "max_output_bytes 0 (no cap)".to_string()
+            } else {
+                format!("max_output_bytes {declared}")
+            };
+            push(
+                report,
+                Severity::Warning,
+                IssueKind::OutputCapClamped,
+                Some(i),
+                format!(
+                    "{asked} exceeds policy max_output_bytes {}; \
+                     the step's stored output would be capped at {} bytes",
+                    policy.max_output_bytes, policy.max_output_bytes
+                ),
+            );
+        }
+    }
+    // Statically knowable truncation: a literal write_file
+    // content larger than the effective cap. The cap limits
+    // stored tool output, not the file, so this step writes
+    // the content whole and its own small result is not
+    // truncated; the warning is that reading the content
+    // back, or passing it to a dependent by reference, would
+    // truncate it at the cap. A templated or referenced
+    // content is runtime data and is not judged here (the
+    // unverifiable-reference warning covers it).
+    if step.tool == "write_file" {
+        let cap = effective_cap(step, policy);
+        if cap > 0 {
+            if let Some(content) = step
+                .args
+                .get("content")
+                .and_then(|value| value.as_str())
+                .filter(|text| !text.contains("{{"))
+            {
+                if content.len() > cap {
+                    push(
+                        report,
+                        Severity::Warning,
+                        IssueKind::OutputTruncationLikely,
+                        Some(i),
+                        format!(
+                            "literal content is {} bytes, over the effective \
+                             max_output_bytes {cap}; the write itself writes it \
+                             whole (the cap limits stored tool output, not the \
+                             file), but reading it back or passing it by \
+                             reference would truncate it at {cap} bytes",
+                            content.len()
+                        ),
+                    );
+                }
+            }
+        }
     }
 }
 

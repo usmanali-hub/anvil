@@ -5,8 +5,11 @@
 //! failed, timeout, skipped, unknown tool, other) and latency
 //! aggregates (total, share of total step latency, mean, p50, p95,
 //! p99, max), the slowest steps with their share of the total,
-//! denied steps with their reasons, and retried steps with their
-//! attempt outcomes and the backoff slept. Malformed lines are
+//! denied steps with their reasons, retried steps with their
+//! attempt outcomes and the backoff slept, and output
+//! truncations (steps whose stored output was cut to fit the
+//! policy `max_output_bytes` cap, with original and stored
+//! byte totals per tool and per run). Malformed lines are
 //! counted and named, never silently dropped. The same report
 //! renders as JSON (`anvil report --json`) for a caller gating on
 //! it, and two reports compare (`anvil report <new> --compare
@@ -66,6 +69,18 @@ pub struct TraceLine {
     pub resolved_from: Vec<String>,
     #[serde(default)]
     pub attempts: Vec<AttemptLine>,
+    /// Stored-output size accounting, present on steps that
+    /// produced an output. Absent on older traces and on steps
+    /// that produced none; both read as no truncation and no
+    /// bytes, never as an error.
+    #[serde(default)]
+    pub output_original_bytes: Option<usize>,
+    #[serde(default)]
+    pub output_stored_bytes: Option<usize>,
+    #[serde(default)]
+    pub output_truncated: Option<bool>,
+    #[serde(default)]
+    pub output_cap_bytes: Option<usize>,
     #[serde(default)]
     pub detail: Option<String>,
 }
@@ -101,6 +116,15 @@ pub struct ToolLatency {
     pub retries: usize,
     /// Backoff slept between attempts, summed over the tool.
     pub backoff_ms: u64,
+    /// Steps of this tool whose stored output was truncated
+    /// to fit the effective `max_output_bytes` cap.
+    pub truncated_steps: usize,
+    /// Original (pre-truncation) output bytes, summed over
+    /// the tool's steps that recorded them.
+    pub output_original_bytes: usize,
+    /// Stored output bytes, summed the same way. The gap
+    /// between the two totals is what the cap cut.
+    pub output_stored_bytes: usize,
 }
 
 impl ToolLatency {
@@ -148,6 +172,12 @@ pub struct Report {
     pub total_retries: usize,
     /// Backoff slept between attempts, summed over all steps.
     pub total_backoff_ms: u64,
+    /// Steps whose stored output was truncated, in trace order.
+    pub truncated: Vec<TraceLine>,
+    /// Original and stored output bytes, summed over the steps
+    /// that recorded them.
+    pub total_output_original_bytes: usize,
+    pub total_output_stored_bytes: usize,
     pub total_latency_ms: f64,
 }
 
@@ -184,8 +214,11 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut skipped = Vec::new();
     let mut fed_by = Vec::new();
     let mut retried = Vec::new();
+    let mut truncated = Vec::new();
     let mut total_retries = 0usize;
     let mut total_backoff_ms = 0u64;
+    let mut total_output_original_bytes = 0usize;
+    let mut total_output_stored_bytes = 0usize;
     let mut total_latency_ms = 0.0;
     for rec in &records {
         if !rec.run_id.is_empty() && !run_ids.contains(&rec.run_id) {
@@ -215,6 +248,14 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         let backoff: u64 = rec.attempts.iter().map(|a| a.backoff_ms).sum();
         tool.backoff_ms += backoff;
         total_backoff_ms += backoff;
+        if rec.output_truncated == Some(true) {
+            tool.truncated_steps += 1;
+            truncated.push(rec.clone());
+        }
+        tool.output_original_bytes += rec.output_original_bytes.unwrap_or(0);
+        tool.output_stored_bytes += rec.output_stored_bytes.unwrap_or(0);
+        total_output_original_bytes += rec.output_original_bytes.unwrap_or(0);
+        total_output_stored_bytes += rec.output_stored_bytes.unwrap_or(0);
 
         if !rec.resolved_from.is_empty() {
             fed_by.push(rec.clone());
@@ -269,6 +310,9 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         retried,
         total_retries,
         total_backoff_ms,
+        truncated,
+        total_output_original_bytes,
+        total_output_stored_bytes,
         total_latency_ms,
     }
 }
@@ -306,6 +350,15 @@ pub fn render(report: &Report, source: &str) -> String {
             report.total_retries,
             report.retried.len(),
             report.total_backoff_ms
+        );
+    }
+    if !report.truncated.is_empty() {
+        let _ = writeln!(
+            out,
+            "output truncations: {} step(s), {} original output bytes -> {} stored",
+            report.truncated.len(),
+            report.total_output_original_bytes,
+            report.total_output_stored_bytes
         );
     }
 
@@ -438,6 +491,25 @@ pub fn render(report: &Report, source: &str) -> String {
             );
         }
     }
+    // Only runs that hit the output cap have truncated steps;
+    // the section appears only then, so reports on older traces
+    // render exactly as before.
+    if !report.truncated.is_empty() {
+        let _ = writeln!(out, "\ntruncated outputs (stored output cut to fit max_output_bytes):");
+        for rec in &report.truncated {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {} original bytes -> {} stored (cap {})",
+                rec.step,
+                rec.tool,
+                rec.output_original_bytes.unwrap_or(0),
+                rec.output_stored_bytes.unwrap_or(0),
+                rec.output_cap_bytes
+                    .map(|cap| cap.to_string())
+                    .unwrap_or_else(|| "unknown".to_string())
+            );
+        }
+    }
     // Only dependency-scheduled runs have skipped steps; the section
     // appears only then, so reports on older traces render exactly
     // as before.
@@ -477,6 +549,9 @@ fn tool_json(agg: &ToolLatency, total_ms: f64) -> Value {
         "retried_steps": agg.retried_steps,
         "retries": agg.retries,
         "backoff_ms": agg.backoff_ms,
+        "truncated_steps": agg.truncated_steps,
+        "output_original_bytes": agg.output_original_bytes,
+        "output_stored_bytes": agg.output_stored_bytes,
     })
 }
 
@@ -512,6 +587,9 @@ fn report_json(report: &Report) -> Value {
         "total_retries": report.total_retries,
         "total_backoff_ms": report.total_backoff_ms,
         "retried_steps": report.retried.len(),
+        "truncated_steps": report.truncated.len(),
+        "total_output_original_bytes": report.total_output_original_bytes,
+        "total_output_stored_bytes": report.total_output_stored_bytes,
         "by_status": report.by_status,
         "by_tool": by_tool,
         "slowest": slowest,
@@ -553,6 +631,7 @@ pub struct ToolDelta {
     pub timeout_delta: i64,
     pub skipped_delta: i64,
     pub retries_delta: i64,
+    pub truncated_steps_delta: i64,
     pub total_ms_delta: f64,
     pub mean_ms_delta: f64,
     pub mean_pct_delta: Option<f64>,
@@ -650,6 +729,7 @@ pub fn compare(old: &Report, new: &Report) -> Comparison {
                 timeout_delta: count_delta(o.timeout, n.timeout),
                 skipped_delta: count_delta(o.skipped, n.skipped),
                 retries_delta: count_delta(o.retries, n.retries),
+                truncated_steps_delta: count_delta(o.truncated_steps, n.truncated_steps),
                 total_ms_delta: n.total_ms - o.total_ms,
                 mean_ms_delta: n.mean_ms - o.mean_ms,
                 mean_pct_delta: pct_delta(o.mean_ms, n.mean_ms),
@@ -716,6 +796,17 @@ pub fn render_comparison(cmp: &Comparison, old_source: &str, new_source: &str) -
         cmp.old.total_backoff_ms,
         cmp.new.total_backoff_ms
     );
+    if !cmp.old.truncated.is_empty() || !cmp.new.truncated.is_empty() {
+        let _ = writeln!(
+            out,
+            "output truncations: {} -> {} ({}), stored output bytes {} -> {}",
+            cmp.old.truncated.len(),
+            cmp.new.truncated.len(),
+            signed_i(count_delta(cmp.old.truncated.len(), cmp.new.truncated.len())),
+            cmp.old.total_output_stored_bytes,
+            cmp.new.total_output_stored_bytes
+        );
+    }
     if !cmp.old.malformed_lines.is_empty() || !cmp.new.malformed_lines.is_empty() {
         let _ = writeln!(
             out,
@@ -811,6 +902,7 @@ pub fn render_comparison_json(cmp: &Comparison, old_source: &str, new_source: &s
                 "timeout_delta": d.timeout_delta,
                 "skipped_delta": d.skipped_delta,
                 "retries_delta": d.retries_delta,
+                "truncated_steps_delta": d.truncated_steps_delta,
                 "total_ms_delta": d.total_ms_delta,
                 "mean_ms_delta": d.mean_ms_delta,
                 "mean_pct_delta": d.mean_pct_delta,
