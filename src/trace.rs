@@ -48,11 +48,14 @@ fn is_zero_u64(value: &u64) -> bool {
 /// `output_cap_bytes` (the effective cap, `0` for no cap), so
 /// a scorer can see what the stored output cost and whether
 /// it was cut to fit the operator's limit; the output itself
-/// is never in the trace. All of these fields are omitted
-/// when absent, so traces of plans without dependencies,
-/// references, or retries keep their earlier shape exactly,
-/// and a step that produced no output omits the output
-/// fields.
+/// is never in the trace. A step the run budget refused
+/// carries status `skipped_budget` and
+/// `skip_reason: "budget_exhausted"`, so a scorer can tell a
+/// budget skip from a dependency skip without parsing the
+/// detail. All of these fields are omitted when absent, so
+/// traces of plans without dependencies, references, retries,
+/// or a budget keep their earlier shape exactly, and a step
+/// that produced no output omits the output fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct TraceRecord {
     pub run_id: String,
@@ -78,6 +81,12 @@ pub struct TraceRecord {
     pub output_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_cap_bytes: Option<usize>,
+    /// Why a step was skipped without running, when the reason
+    /// is a named budget refusal: `budget_exhausted` on a
+    /// `skipped_budget` step. Dependency skips name their
+    /// dependency in `detail` and omit this field, as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

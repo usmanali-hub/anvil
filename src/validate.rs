@@ -28,6 +28,15 @@
 //!   `0`, asking for no cap). Clamps are warnings, not errors,
 //!   matching the runtime: an over-asking plan still runs,
 //!   with the operator's budget;
+//! - a plan run budget the policy would clamp (`max_run_ms` /
+//!   `max_tool_calls` declared above the policy ceiling, or
+//!   `0` asking for no budget), and a budget the plan would
+//!   exhaust: `max_tool_calls` below the step count predicts
+//!   budget skips if every step becomes ready, declared
+//!   retries that could spend past the cap warn as possible
+//!   exhaustion, and a finite `max_run_ms` warns that steps
+//!   dispatched after it elapses would be budget-skipped,
+//!   with how many a runtime outcome validation cannot time;
 //! - literal content already over the output cap: a
 //!   `write_file` step whose literal `content` is larger than
 //!   the effective `max_output_bytes`. The write itself is
@@ -59,6 +68,7 @@
 //! or a step timing out are all runtime outcomes, not
 //! validation findings.
 
+use crate::budget::effective_budget;
 use crate::output::effective_cap;
 use crate::plan::Plan;
 use crate::policy::{Permission, Policy};
@@ -139,6 +149,17 @@ pub enum IssueKind {
     /// reading it back or passing it by reference would
     /// truncate it.
     OutputTruncationLikely,
+    /// A plan-declared run budget (`max_run_ms` or
+    /// `max_tool_calls`) exceeds the policy ceiling (or is
+    /// `0`, asking for no budget) and would be clamped to it.
+    BudgetClamped,
+    /// The effective run budget would, or could, refuse
+    /// steps: `max_tool_calls` below the step count, declared
+    /// retries that could spend past it, or a finite
+    /// `max_run_ms` after which dispatched steps are
+    /// budget-skipped. Refused steps are recorded
+    /// `skipped_budget` with reason `budget_exhausted`.
+    BudgetExhaustionLikely,
     /// Part of the plan cannot be checked statically: a value
     /// substituted from an earlier step's output, an absolute
     /// path with no workspace to check against, or symlink
@@ -162,6 +183,8 @@ impl IssueKind {
             IssueKind::TimeoutClamped => "timeout_clamped",
             IssueKind::OutputCapClamped => "output_cap_clamped",
             IssueKind::OutputTruncationLikely => "output_truncation_likely",
+            IssueKind::BudgetClamped => "budget_clamped",
+            IssueKind::BudgetExhaustionLikely => "budget_exhaustion_likely",
             IssueKind::Unverifiable => "unverifiable",
         }
     }
@@ -221,6 +244,21 @@ pub struct ValidationReport {
     /// path. A step that would be denied both ways counts once,
     /// as it would be denied once.
     pub predicted_denials: usize,
+    /// The effective run budget, after the plan's declaration
+    /// is clamped to policy (`0` on an axis means unlimited
+    /// there). On malformed plan JSON these are the policy
+    /// values, the only budget knowable.
+    pub budget_max_run_ms: u64,
+    pub budget_max_tool_calls: usize,
+    /// Steps that would be budget-skipped on the tool-call
+    /// axis if every step becomes ready and succeeds first
+    /// try: `step_count - budget_max_tool_calls` when the cap
+    /// is finite and below the step count, else `0`. A
+    /// dependency skip can lower the budget-skip count (that
+    /// step was never dispatched), and spent retries or an
+    /// elapsed `max_run_ms` can raise it; both are runtime
+    /// outcomes, named in the warning.
+    pub predicted_budget_skips: usize,
     pub error_count: usize,
     pub warning_count: usize,
     pub issues: Vec<ValidationIssue>,
@@ -275,6 +313,18 @@ impl ValidationReport {
             self.read_only_steps, self.write_steps, self.exec_steps, self.unknown_tool_steps
         );
         let _ = writeln!(out, "predicted denials: {}", self.predicted_denials);
+        // The budget line appears only when a budget is set,
+        // so reports on unbudgeted plans render as before.
+        if self.budget_max_run_ms > 0 || self.budget_max_tool_calls > 0 {
+            let _ = writeln!(
+                out,
+                "run budget: max_run_ms {}, max_tool_calls {} \
+                 (0 = unlimited on that axis); predicted budget skips: {}",
+                self.budget_max_run_ms,
+                self.budget_max_tool_calls,
+                self.predicted_budget_skips
+            );
+        }
         for (title, severity) in [("errors", Severity::Error), ("warnings", Severity::Warning)] {
             let _ = writeln!(out, "\n{title}:");
             let mut any = false;
@@ -392,6 +442,9 @@ fn empty_report(policy: &Policy) -> ValidationReport {
         exec_steps: 0,
         unknown_tool_steps: 0,
         predicted_denials: 0,
+        budget_max_run_ms: policy.max_run_ms,
+        budget_max_tool_calls: policy.max_tool_calls,
+        predicted_budget_skips: 0,
         error_count: 0,
         warning_count: 0,
         issues: Vec::new(),
@@ -668,6 +721,8 @@ pub fn validate_plan(
             );
         }
     }
+
+    check_budget(&mut report, &mut push, plan, policy);
 
     report.predicted_denials = denied_steps.len();
     finish(&mut report);
@@ -1115,6 +1170,138 @@ fn check_clamps(
                 }
             }
         }
+    }
+}
+
+/// The plan's run budget against the policy ceilings, and
+/// whether the effective budget would refuse steps. Clamps
+/// and predicted exhaustion are warnings, not errors,
+/// matching the runtime: an over-asking or over-long plan
+/// still runs, with the operator's budget, and the steps it
+/// refuses are recorded `skipped_budget` with reason
+/// `budget_exhausted` rather than silently dropped. A plan
+/// that tightens the budget under the policy ceiling, or
+/// declares one under an unlimited policy, runs as declared
+/// and is not warned about for the clamp.
+fn check_budget(
+    report: &mut ValidationReport,
+    push: &mut impl FnMut(&mut ValidationReport, Severity, IssueKind, Option<usize>, String),
+    plan: &Plan,
+    policy: &Policy,
+) {
+    let budget = effective_budget(plan, policy);
+    report.budget_max_run_ms = budget.max_run_ms;
+    report.budget_max_tool_calls = budget.max_tool_calls;
+
+    // Clamps, per axis: a declaration above a finite policy
+    // ceiling, or `0` asking for no budget under one, runs
+    // with the policy value.
+    if let Some(declared) = plan.max_run_ms {
+        if policy.max_run_ms > 0 && (declared == 0 || declared > policy.max_run_ms) {
+            let asked = if declared == 0 {
+                "max_run_ms 0 (no budget)".to_string()
+            } else {
+                format!("max_run_ms {declared}")
+            };
+            push(
+                report,
+                Severity::Warning,
+                IssueKind::BudgetClamped,
+                None,
+                format!(
+                    "plan {asked} exceeds policy max_run_ms {}; \
+                     the run would be budgeted at {} ms",
+                    policy.max_run_ms, policy.max_run_ms
+                ),
+            );
+        }
+    }
+    if let Some(declared) = plan.max_tool_calls {
+        if policy.max_tool_calls > 0 && (declared == 0 || declared > policy.max_tool_calls) {
+            let asked = if declared == 0 {
+                "max_tool_calls 0 (no budget)".to_string()
+            } else {
+                format!("max_tool_calls {declared}")
+            };
+            push(
+                report,
+                Severity::Warning,
+                IssueKind::BudgetClamped,
+                None,
+                format!(
+                    "plan {asked} exceeds policy max_tool_calls {}; \
+                     the run would be budgeted at {} tool calls",
+                    policy.max_tool_calls, policy.max_tool_calls
+                ),
+            );
+        }
+    }
+
+    // Predicted exhaustion on the tool-call axis, the one
+    // axis arithmetic can settle before anything runs.
+    if budget.max_tool_calls > 0 {
+        if budget.max_tool_calls < plan.steps.len() {
+            let skips = plan.steps.len() - budget.max_tool_calls;
+            report.predicted_budget_skips = skips;
+            push(
+                report,
+                Severity::Warning,
+                IssueKind::BudgetExhaustionLikely,
+                None,
+                format!(
+                    "max_tool_calls {} is below the plan's {} steps; \
+                     if every step becomes ready, at least {skips} step(s) \
+                     would be skipped_budget (budget_exhausted) even \
+                     succeeding first try, and spent retries consume \
+                     slots too",
+                    budget.max_tool_calls,
+                    plan.steps.len()
+                ),
+            );
+        } else {
+            // The cap covers every step once, but declared
+            // retries are extra tool calls: if they are all
+            // spent, later steps can still be refused.
+            let worst_case: usize = plan
+                .steps
+                .iter()
+                .map(|step| 1 + RetryConfig::effective(step, policy).max_retries as usize)
+                .sum();
+            if worst_case > budget.max_tool_calls {
+                push(
+                    report,
+                    Severity::Warning,
+                    IssueKind::BudgetExhaustionLikely,
+                    None,
+                    format!(
+                        "declared retries could take tool calls to {worst_case}, \
+                         over max_tool_calls {}; if retries are spent, later \
+                         steps could be skipped_budget (budget_exhausted)",
+                        budget.max_tool_calls
+                    ),
+                );
+            }
+        }
+    }
+
+    // The wall-clock axis cannot be timed statically: step
+    // durations are runtime outcomes. Say what the budget
+    // will do, and that how many steps it refuses is not
+    // knowable here, rather than predicting a count.
+    if budget.max_run_ms > 0 {
+        push(
+            report,
+            Severity::Warning,
+            IssueKind::BudgetExhaustionLikely,
+            None,
+            format!(
+                "max_run_ms {} budget set; steps dispatched after {} ms \
+                 would be skipped_budget (budget_exhausted); validate \
+                 cannot predict step durations, so how many is a \
+                 runtime outcome",
+                budget.max_run_ms, budget.max_run_ms
+            ),
+        );
     }
 }
 

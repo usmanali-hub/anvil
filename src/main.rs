@@ -340,11 +340,17 @@ fn run_cmd(args: &[String]) -> ExitCode {
             truncated
         );
     }
-    // The skipped, retried, and truncated counts appear only
-    // when a plan actually skipped, retried, or truncated
-    // steps, so output for other plans is unchanged.
+    // The skipped, budget-skipped, retried, and truncated
+    // counts appear only when a plan actually skipped,
+    // budget-skipped, retried, or truncated steps, so output
+    // for other plans is unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
+    } else {
+        String::new()
+    };
+    let budget_skipped = if summary.steps_budget_skipped > 0 {
+        format!(", {} budget-skipped", summary.steps_budget_skipped)
     } else {
         String::new()
     };
@@ -359,7 +365,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         String::new()
     };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -367,11 +373,17 @@ fn run_cmd(args: &[String]) -> ExitCode {
         summary.steps_failed,
         summary.steps_timeout,
         skipped,
+        budget_skipped,
         retried,
         truncated,
         summary.total_latency_ms
     );
-    if summary.steps_failed > 0 || summary.steps_timeout > 0 {
+    // A budget-skipped step means the plan did not finish:
+    // exit nonzero so a caller gating on the exit code does
+    // not read a cut-short run as success. (A dependency skip
+    // already implies a failed, denied, or timed-out step
+    // upstream of it.)
+    if summary.steps_failed > 0 || summary.steps_timeout > 0 || summary.steps_budget_skipped > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

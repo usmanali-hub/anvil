@@ -9,7 +9,10 @@
 //! attempt outcomes and the backoff slept, and output
 //! truncations (steps whose stored output was cut to fit the
 //! policy `max_output_bytes` cap, with original and stored
-//! byte totals per tool and per run). Malformed lines are
+//! byte totals per tool and per run), and budget skips
+//! (steps the run budget refused, status `skipped_budget`
+//! with skip reason `budget_exhausted`, counted per tool and
+//! per run and diffed in comparisons). Malformed lines are
 //! counted and named, never silently dropped. The same report
 //! renders as JSON (`anvil report --json`) for a caller gating on
 //! it, and two reports compare (`anvil report <new> --compare
@@ -81,6 +84,12 @@ pub struct TraceLine {
     pub output_truncated: Option<bool>,
     #[serde(default)]
     pub output_cap_bytes: Option<usize>,
+    /// `budget_exhausted` on a `skipped_budget` step. Absent
+    /// on older traces and on every other step; a budget skip
+    /// is also recognised by its status alone, so a trace
+    /// written before this field still aggregates.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
 }
@@ -101,7 +110,11 @@ pub struct ToolLatency {
     pub denied: usize,
     pub failed: usize,
     pub timeout: usize,
+    /// Dependency skips (`skipped_dependency`).
     pub skipped: usize,
+    /// Budget skips (`skipped_budget`, reason
+    /// `budget_exhausted`): steps the run budget refused.
+    pub budget_skipped: usize,
     pub unknown_tool: usize,
     pub other: usize,
     pub total_ms: f64,
@@ -129,7 +142,8 @@ pub struct ToolLatency {
 
 impl ToolLatency {
     /// Fraction of the tool's steps that ended `ok`, 0.0 to 1.0.
-    /// Denied and skipped steps count against it: they are steps
+    /// Denied and skipped steps (dependency and budget alike)
+    /// count against it: they are steps
     /// the plan asked for that produced no result. A tool with no
     /// steps (only possible in a comparison) rates 0.0.
     pub fn ok_rate(&self) -> f64 {
@@ -164,7 +178,12 @@ pub struct Report {
     pub slowest: Vec<TraceLine>,
     pub denied: Vec<TraceLine>,
     pub timed_out: Vec<TraceLine>,
+    /// Dependency-skipped steps, in trace order.
     pub skipped: Vec<TraceLine>,
+    /// Budget-skipped steps (`skipped_budget`), in trace
+    /// order: what the run budget refused, with the limit
+    /// that bit in each detail.
+    pub budget_skipped: Vec<TraceLine>,
     pub fed_by: Vec<TraceLine>,
     /// Steps that took more than one attempt, in trace order.
     pub retried: Vec<TraceLine>,
@@ -212,6 +231,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut denied = Vec::new();
     let mut timed_out = Vec::new();
     let mut skipped = Vec::new();
+    let mut budget_skipped = Vec::new();
     let mut fed_by = Vec::new();
     let mut retried = Vec::new();
     let mut truncated = Vec::new();
@@ -237,6 +257,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "failed" => tool.failed += 1,
             "timeout" => tool.timeout += 1,
             "skipped_dependency" => tool.skipped += 1,
+            "skipped_budget" => tool.budget_skipped += 1,
             "unknown_tool" => tool.unknown_tool += 1,
             _ => tool.other += 1,
         }
@@ -267,6 +288,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "denied" => denied.push(rec.clone()),
             "timeout" => timed_out.push(rec.clone()),
             "skipped_dependency" => skipped.push(rec.clone()),
+            "skipped_budget" => budget_skipped.push(rec.clone()),
             _ => {}
         }
     }
@@ -306,6 +328,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         denied,
         timed_out,
         skipped,
+        budget_skipped,
         fed_by,
         retried,
         total_retries,
@@ -350,6 +373,13 @@ pub fn render(report: &Report, source: &str) -> String {
             report.total_retries,
             report.retried.len(),
             report.total_backoff_ms
+        );
+    }
+    if !report.budget_skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "budget skips: {} step(s) skipped_budget (budget_exhausted)",
+            report.budget_skipped.len()
         );
     }
     if !report.truncated.is_empty() {
@@ -510,6 +540,21 @@ pub fn render(report: &Report, source: &str) -> String {
             );
         }
     }
+    // Only budgeted runs have budget-skipped steps; the section
+    // appears only then, so reports on older traces render exactly
+    // as before.
+    if !report.budget_skipped.is_empty() {
+        let _ = writeln!(out, "\nbudget-skipped steps (run budget exhausted):");
+        for rec in &report.budget_skipped {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {}",
+                rec.step,
+                rec.tool,
+                rec.detail.as_deref().unwrap_or("(no reason recorded)")
+            );
+        }
+    }
     // Only dependency-scheduled runs have skipped steps; the section
     // appears only then, so reports on older traces render exactly
     // as before.
@@ -536,6 +581,7 @@ fn tool_json(agg: &ToolLatency, total_ms: f64) -> Value {
         "failed": agg.failed,
         "timeout": agg.timeout,
         "skipped": agg.skipped,
+        "budget_skipped": agg.budget_skipped,
         "unknown_tool": agg.unknown_tool,
         "other": agg.other,
         "ok_rate": agg.ok_rate(),
@@ -587,6 +633,7 @@ fn report_json(report: &Report) -> Value {
         "total_retries": report.total_retries,
         "total_backoff_ms": report.total_backoff_ms,
         "retried_steps": report.retried.len(),
+        "budget_skipped_steps": report.budget_skipped.len(),
         "truncated_steps": report.truncated.len(),
         "total_output_original_bytes": report.total_output_original_bytes,
         "total_output_stored_bytes": report.total_output_stored_bytes,
@@ -630,6 +677,7 @@ pub struct ToolDelta {
     pub denied_delta: i64,
     pub timeout_delta: i64,
     pub skipped_delta: i64,
+    pub budget_skipped_delta: i64,
     pub retries_delta: i64,
     pub truncated_steps_delta: i64,
     pub total_ms_delta: f64,
@@ -728,6 +776,7 @@ pub fn compare(old: &Report, new: &Report) -> Comparison {
                 denied_delta: count_delta(o.denied, n.denied),
                 timeout_delta: count_delta(o.timeout, n.timeout),
                 skipped_delta: count_delta(o.skipped, n.skipped),
+                budget_skipped_delta: count_delta(o.budget_skipped, n.budget_skipped),
                 retries_delta: count_delta(o.retries, n.retries),
                 truncated_steps_delta: count_delta(o.truncated_steps, n.truncated_steps),
                 total_ms_delta: n.total_ms - o.total_ms,
@@ -796,6 +845,18 @@ pub fn render_comparison(cmp: &Comparison, old_source: &str, new_source: &str) -
         cmp.old.total_backoff_ms,
         cmp.new.total_backoff_ms
     );
+    if !cmp.old.budget_skipped.is_empty() || !cmp.new.budget_skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "budget skips: {} -> {} ({})",
+            cmp.old.budget_skipped.len(),
+            cmp.new.budget_skipped.len(),
+            signed_i(count_delta(
+                cmp.old.budget_skipped.len(),
+                cmp.new.budget_skipped.len()
+            ))
+        );
+    }
     if !cmp.old.truncated.is_empty() || !cmp.new.truncated.is_empty() {
         let _ = writeln!(
             out,
@@ -901,6 +962,7 @@ pub fn render_comparison_json(cmp: &Comparison, old_source: &str, new_source: &s
                 "failed_delta": d.failed_delta,
                 "timeout_delta": d.timeout_delta,
                 "skipped_delta": d.skipped_delta,
+                "budget_skipped_delta": d.budget_skipped_delta,
                 "retries_delta": d.retries_delta,
                 "truncated_steps_delta": d.truncated_steps_delta,
                 "total_ms_delta": d.total_ms_delta,

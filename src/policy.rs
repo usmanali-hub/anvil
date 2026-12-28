@@ -94,6 +94,32 @@ pub struct Policy {
     /// whatever tool produced it.
     #[serde(default = "default_max_output_bytes")]
     pub max_output_bytes: usize,
+    /// Wall-clock budget for a whole run, in milliseconds:
+    /// steps dispatched at or after this elapsed time are
+    /// recorded `skipped_budget` with reason
+    /// `budget_exhausted` instead of running. Default `0`,
+    /// meaning no budget (unlimited) — unlike the other caps
+    /// there is no finite default, because a runtime that
+    /// silently cut long plans off at an invented deadline
+    /// would break legitimate work; the operator opts in. A
+    /// plan may declare its own `max_run_ms` to tighten this
+    /// for itself, never to widen it; declaring `0` asks for
+    /// no budget and is clamped to this value. In-flight
+    /// steps are not preempted: the budget bounds when new
+    /// work may start. See `budget.rs`.
+    #[serde(default)]
+    pub max_run_ms: u64,
+    /// Cap on tool calls dispatched in one run, retry
+    /// attempts included: once this many calls have been
+    /// dispatched, further steps are recorded
+    /// `skipped_budget` with reason `budget_exhausted`.
+    /// Default `0`, meaning no cap, for the same reason as
+    /// `max_run_ms`. A plan may declare its own
+    /// `max_tool_calls` to tighten this, never to widen it.
+    /// Denied and unknown-tool steps consume a slot: they
+    /// were dispatched. See `budget.rs`.
+    #[serde(default)]
+    pub max_tool_calls: usize,
 }
 
 fn default_timeout_ms() -> u64 {
@@ -131,6 +157,8 @@ impl Default for Policy {
             max_retries_cap: default_max_retries_cap(),
             max_backoff_ms: default_max_backoff_ms(),
             max_output_bytes: default_max_output_bytes(),
+            max_run_ms: 0,
+            max_tool_calls: 0,
         }
     }
 }
@@ -146,6 +174,8 @@ impl Policy {
             max_retries_cap: default_max_retries_cap(),
             max_backoff_ms: default_max_backoff_ms(),
             max_output_bytes: default_max_output_bytes(),
+            max_run_ms: 0,
+            max_tool_calls: 0,
         }
     }
 
@@ -153,9 +183,10 @@ impl Policy {
     /// `Runtime::new`, so a zero pool width fails with a clear error
     /// however the policy was built. The retry caps need no check:
     /// `max_retries_cap: 0` (retries disabled) and
-    /// `max_backoff_ms: 0` (immediate retries) and
-    /// `max_output_bytes: 0` (no stored-output cap) are both
-    /// meaningful operator settings, not errors.
+    /// `max_backoff_ms: 0` (immediate retries),
+    /// `max_output_bytes: 0` (no stored-output cap), and
+    /// `max_run_ms: 0` / `max_tool_calls: 0` (no run budget)
+    /// are all meaningful operator settings, not errors.
     pub fn validate(&self) -> Result<(), String> {
         if self.max_workers == 0 {
             return Err(format!(

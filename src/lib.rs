@@ -40,8 +40,17 @@
 //! with a marker naming the original size and the cap,
 //! dependents referencing the step receive the truncated
 //! value, and the trace records the original size, the stored
-//! size, and whether it was cut.
+//! size, and whether it was cut. The run as a whole can be
+//! held to a budget: policy `max_run_ms` (wall clock) and
+//! `max_tool_calls` (calls dispatched, retries included),
+//! both defaulting to `0` for no budget, tightened by a
+//! smaller plan declaration and never widened. A step
+//! dispatched after the budget is exhausted is recorded
+//! `skipped_budget` with reason `budget_exhausted`, dependents
+//! included, and a retry the budget refuses does not run;
+//! in-flight steps are not preempted.
 
+pub mod budget;
 pub mod output;
 pub mod plan;
 pub mod policy;
@@ -54,6 +63,7 @@ pub mod tools;
 pub mod trace;
 pub mod validate;
 
+pub use budget::{effective_budget, BudgetExhausted, BudgetState, RunBudget};
 pub use plan::{Plan, PlanError, ToolCall};
 pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
 pub use output::{cap_output, effective_cap, OutputInfo};

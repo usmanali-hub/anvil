@@ -106,6 +106,26 @@ pub struct ToolCall {
 pub struct Plan {
     #[serde(default)]
     pub name: String,
+    /// Optional wall-clock budget for this run, in
+    /// milliseconds. The policy's `max_run_ms` is a hard
+    /// ceiling: the effective budget is the smaller of the
+    /// two, so a plan can ask to finish sooner but never run
+    /// longer than the operator allows. Declaring `0` asks
+    /// for no budget and is clamped to the policy value;
+    /// only the operator can set `0` in the policy and mean
+    /// unlimited. Steps dispatched after the budget elapses
+    /// are recorded `skipped_budget` with reason
+    /// `budget_exhausted`. See `budget.rs`.
+    #[serde(default)]
+    pub max_run_ms: Option<u64>,
+    /// Optional cap on tool calls dispatched in this run,
+    /// retry attempts included, clamped to the policy's
+    /// `max_tool_calls` exactly as `max_run_ms` is clamped
+    /// above. Steps dispatched after the cap is reached are
+    /// recorded `skipped_budget` with reason
+    /// `budget_exhausted`.
+    #[serde(default)]
+    pub max_tool_calls: Option<usize>,
     pub steps: Vec<ToolCall>,
 }
 

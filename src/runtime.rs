@@ -1,3 +1,4 @@
+use crate::budget::{effective_budget, BudgetExhausted, BudgetState};
 use crate::output::{cap_output, effective_cap, OutputInfo};
 use crate::plan::{Plan, ToolCall};
 use crate::policy::Policy;
@@ -25,6 +26,13 @@ pub enum StepStatus {
     /// The step was not run because a dependency did not complete
     /// ok. The outcome detail names that dependency.
     SkippedDependency,
+    /// The step was not run because the run budget
+    /// (`max_run_ms` / `max_tool_calls`, see `budget.rs`) was
+    /// exhausted before it was dispatched, or because a
+    /// dependency was budget-skipped. The outcome carries
+    /// skip reason `budget_exhausted` and a detail naming the
+    /// limit that bit.
+    SkippedBudget,
 }
 
 impl StepStatus {
@@ -36,6 +44,7 @@ impl StepStatus {
             StepStatus::Timeout => "timeout",
             StepStatus::UnknownTool => "unknown_tool",
             StepStatus::SkippedDependency => "skipped_dependency",
+            StepStatus::SkippedBudget => "skipped_budget",
         }
     }
 }
@@ -96,6 +105,13 @@ pub struct StepOutcome {
     pub output_truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_cap_bytes: Option<usize>,
+    /// Why a step was skipped without running, when the
+    /// reason is a named budget refusal: `budget_exhausted`
+    /// on a `skipped_budget` step, in the outcome and the
+    /// trace. Dependency skips omit it and name their
+    /// dependency in `detail`, as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,7 +134,21 @@ pub struct RunSummary {
     pub steps_denied: usize,
     pub steps_failed: usize,
     pub steps_timeout: usize,
+    /// Steps skipped because a dependency did not complete ok.
     pub steps_skipped: usize,
+    /// Steps skipped because the run budget was exhausted
+    /// before they were dispatched (dependents of a
+    /// budget-skipped step included). Their own count, never
+    /// folded into failed or into dependency skips.
+    pub steps_budget_skipped: usize,
+    /// The effective run budget this run ran under, after the
+    /// plan's declaration was clamped to policy (`0` on an
+    /// axis means unlimited there).
+    pub budget_max_run_ms: u64,
+    pub budget_max_tool_calls: usize,
+    /// Tool calls dispatched, retry attempts included: what
+    /// `budget_max_tool_calls` was spent on.
+    pub tool_calls_dispatched: usize,
     /// Steps that took more than one attempt, whatever their
     /// final status. A step counted here is also counted under
     /// its final status above; this is not a separate outcome.
@@ -220,6 +250,20 @@ impl Runtime {
     /// The outcome and trace record the original and stored
     /// sizes and whether the output was cut.
     ///
+    /// The run budget (policy `max_run_ms` / `max_tool_calls`,
+    /// tightened by any smaller plan declaration, never
+    /// widened; see `budget.rs`) is checked at dispatch: a
+    /// step dispatched after the wall-clock budget elapsed or
+    /// the tool-call cap was reached is recorded
+    /// `skipped_budget` with reason `budget_exhausted`, never
+    /// silently dropped, and dependents of a budget-skipped
+    /// step are budget-skipped the same way. A retry attempt
+    /// reserves budget again before it runs. In-flight steps
+    /// are not preempted: the budget bounds when new work may
+    /// start, so a run can exceed `max_run_ms` by its longest
+    /// in-flight step. With no budget set (the default) none
+    /// of this engages and behaviour is exactly as before.
+    ///
     /// Either way the policy gate applies to every step before its
     /// tool runs, exactly as a sequential step.
     pub fn run_with_sink(
@@ -237,13 +281,17 @@ impl Runtime {
         );
         let mut writer = trace_path.and_then(|p| TraceWriter::create(p).ok());
         let started = Instant::now();
+        // The effective budget, resolved once: the plan may
+        // tighten the policy's run budget, never widen it.
+        // The clock starts here, before the first dispatch.
+        let budget = BudgetState::new(effective_budget(plan, &self.policy), started);
         let mut slots: Vec<Option<StepOutcome>> =
             (0..plan.steps.len()).map(|_| None).collect();
 
         if plan.has_dependencies() || plan.has_references() {
-            self.run_dag(&run_id, plan, &mut slots, &mut writer, &mut sink);
+            self.run_dag(&run_id, plan, &budget, &mut slots, &mut writer, &mut sink);
         } else {
-            self.run_batches(&run_id, plan, &mut slots, &mut writer, &mut sink);
+            self.run_batches(&run_id, plan, &budget, &mut slots, &mut writer, &mut sink);
         }
 
         let outcomes: Vec<StepOutcome> = slots
@@ -257,10 +305,16 @@ impl Runtime {
         let steps_denied = count(StepStatus::Denied);
         let steps_timeout = count(StepStatus::Timeout);
         let steps_skipped = count(StepStatus::SkippedDependency);
+        let steps_budget_skipped = count(StepStatus::SkippedBudget);
         // Unknown-tool steps count as failed, as before; skipped
-        // steps are their own count, never folded into failed.
-        let steps_failed =
-            outcomes.len() - steps_ok - steps_denied - steps_timeout - steps_skipped;
+        // steps (dependency and budget alike) are their own
+        // counts, never folded into failed.
+        let steps_failed = outcomes.len()
+            - steps_ok
+            - steps_denied
+            - steps_timeout
+            - steps_skipped
+            - steps_budget_skipped;
         let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
         let steps_truncated = outcomes
             .iter()
@@ -275,6 +329,10 @@ impl Runtime {
             steps_failed,
             steps_timeout,
             steps_skipped,
+            steps_budget_skipped,
+            budget_max_run_ms: budget.budget().max_run_ms,
+            budget_max_tool_calls: budget.budget().max_tool_calls,
+            tool_calls_dispatched: budget.dispatched(),
             steps_retried,
             steps_truncated,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -288,21 +346,53 @@ impl Runtime {
         &self,
         run_id: &str,
         plan: &Plan,
+        budget: &BudgetState,
         slots: &mut [Option<StepOutcome>],
         writer: &mut Option<TraceWriter>,
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
     ) {
         for batch in plan.execution_batches() {
-            if batch.len() == 1 {
-                let i = batch[0];
-                let outcome =
-                    self.run_step_guarded(i, &plan.steps[i], &plan.steps[i].args, Vec::new());
+            // Budget reservation for the whole batch, in
+            // step-index order, before any worker starts: which
+            // steps of a parallel batch get the remaining
+            // tool-call slots is deterministic (the earliest
+            // indices), not a race between workers, and the
+            // wall-clock check reads the moment the batch is
+            // dispatched, which is when its steps start.
+            // Refused steps are budget-skipped in place; the
+            // reserved remainder runs as before. A reserved
+            // step queued behind the pool still runs even if
+            // the deadline passes while it waits: reservation
+            // is the dispatch decision, and in-flight work is
+            // not preempted.
+            let mut reserved: Vec<usize> = Vec::new();
+            for &i in &batch {
+                match budget.try_reserve() {
+                    Ok(()) => reserved.push(i),
+                    Err(exhausted) => {
+                        let outcome = Self::budget_skipped(i, &plan.steps[i], &exhausted);
+                        if let Some(s) = sink.as_deref_mut() {
+                            s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                        }
+                        slots[i] = Some(outcome);
+                    }
+                }
+            }
+            if reserved.len() == 1 {
+                let i = reserved[0];
+                let outcome = self.run_step_guarded(
+                    i,
+                    &plan.steps[i],
+                    &plan.steps[i].args,
+                    Vec::new(),
+                    budget,
+                );
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
                 slots[i] = Some(outcome);
-            } else {
-                self.run_batch(run_id, plan, &batch, slots, sink);
+            } else if !reserved.is_empty() {
+                self.run_batch(run_id, plan, &reserved, budget, slots, sink);
             }
             // The trace file is written batch by batch, in step-index
             // order, once the batch has finished.
@@ -329,7 +419,13 @@ impl Runtime {
     /// reference. A step whose references cannot be resolved (a
     /// path missing from an `ok` output) is resolved locally as
     /// `failed` with latency 0 and never dispatched; its
-    /// dependents then skip through the ordinary cascade. The sink
+    /// dependents then skip through the ordinary cascade.
+    /// Dispatch is also where the run budget is reserved: a
+    /// ready step the budget refuses is resolved locally as
+    /// `skipped_budget` with reason `budget_exhausted`, and
+    /// its dependents cascade as budget skips too, because
+    /// the budget never un-exhausts and no dependent of a
+    /// budget-skipped step can become runnable again. The sink
     /// fires in completion order (skips fire when the skip is
     /// decided); the trace file is flushed as the longest resolved
     /// index-ordered prefix, so it stays ordered by step index and
@@ -343,6 +439,7 @@ impl Runtime {
         &self,
         run_id: &str,
         plan: &Plan,
+        budget: &BudgetState,
         slots: &mut [Option<StepOutcome>],
         writer: &mut Option<TraceWriter>,
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
@@ -384,8 +481,13 @@ impl Runtime {
                     match item {
                         None => break,
                         Some((i, args, resolved_from)) => {
-                            let outcome =
-                                self.run_step_guarded(i, &plan.steps[i], &args, resolved_from);
+                            let outcome = self.run_step_guarded(
+                                i,
+                                &plan.steps[i],
+                                &args,
+                                resolved_from,
+                                budget,
+                            );
                             if tx.send((i, outcome)).is_err() {
                                 break;
                             }
@@ -409,7 +511,7 @@ impl Runtime {
 
             // Roots first, in step-index order.
             let roots: Vec<usize> = (0..n).filter(|&i| remaining[i] == 0).collect();
-            Self::dispatch_ready(&queue, plan, &outputs, &roots, &mut local);
+            Self::dispatch_ready(&queue, plan, budget, &outputs, &roots, &mut local);
 
             let mut resolved = 0usize;
             let mut next_trace = 0usize;
@@ -448,7 +550,7 @@ impl Runtime {
                         }
                     }
                     ready.sort_unstable();
-                    Self::dispatch_ready(&queue, plan, &outputs, &ready, &mut local);
+                    Self::dispatch_ready(&queue, plan, budget, &outputs, &ready, &mut local);
                 } else {
                     // Skip cascade: every unresolved dependent of a
                     // non-ok step is skipped, transitively, in
@@ -472,16 +574,40 @@ impl Runtime {
                                 .as_ref()
                                 .map(|o| o.status.as_str())
                                 .unwrap_or("not ok");
+                            // A dependent of a budget-skipped
+                            // step is itself budget-skipped:
+                            // the budget never un-exhausts, so
+                            // it can never become runnable, and
+                            // the traced reason stays the root
+                            // cause. Any other non-ok dependency
+                            // skips it as before, naming the
+                            // dependency and its status.
+                            let (skip_status, detail) =
+                                if dep_status == StepStatus::SkippedBudget.as_str() {
+                                    (
+                                        StepStatus::SkippedBudget,
+                                        format!(
+                                            "budget_exhausted: dependency '{dep_name}' \
+                                             was skipped because the run budget was \
+                                             exhausted; step not run"
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        StepStatus::SkippedDependency,
+                                        format!(
+                                            "dependency '{dep_name}' ended with status \
+                                             {dep_status}; step not run"
+                                        ),
+                                    )
+                                };
                             let outcome = Self::outcome(
                                 d,
                                 &plan.steps[d],
-                                StepStatus::SkippedDependency,
+                                skip_status,
                                 0.0,
                                 None,
-                                Some(format!(
-                                    "dependency '{dep_name}' ended with status \
-                                     {dep_status}; step not run"
-                                )),
+                                Some(detail),
                                 Vec::new(),
                                 args_hash(&plan.steps[d].args),
                             );
@@ -559,11 +685,16 @@ impl Runtime {
         });
     }
 
-    /// Substitute output references for each ready step and queue
-    /// it for a worker with concrete args. A step whose references
-    /// cannot be resolved is not queued: it is handed back through
+    /// Substitute output references for each ready step, reserve
+    /// run budget for it, and queue it for a worker with
+    /// concrete args. A step whose references cannot be
+    /// resolved is not queued and consumes no budget: it is
+    /// handed back through
     /// `local` as an outcome the coordinator processes like any
-    /// other, `skipped_dependency` when the referenced step has
+    /// other, `skipped_budget` when the run budget refuses the
+    /// dispatch (checked after substitution, in ready order, so
+    /// which steps get the remaining tool-call slots is
+    /// deterministic), `skipped_dependency` when the referenced step has
     /// no `ok` output (the backstop for plans built without
     /// validation; a validated plan skips such a step through its
     /// dependency edge before it is ever ready) and `failed` when
@@ -575,6 +706,7 @@ impl Runtime {
             Condvar,
         )>,
         plan: &Plan,
+        budget: &BudgetState,
         outputs: &HashMap<String, Value>,
         ready: &[usize],
         local: &mut VecDeque<(usize, StepOutcome)>,
@@ -582,7 +714,15 @@ impl Runtime {
         let mut to_queue: Vec<(usize, Value, Vec<String>)> = Vec::new();
         for &i in ready {
             match resolve_references(&plan.steps[i].args, outputs) {
-                Ok((args, resolved_from)) => to_queue.push((i, args, resolved_from)),
+                Ok((args, resolved_from)) => match budget.try_reserve() {
+                    Ok(()) => to_queue.push((i, args, resolved_from)),
+                    Err(exhausted) => {
+                        local.push_back((
+                            i,
+                            Self::budget_skipped(i, &plan.steps[i], &exhausted),
+                        ));
+                    }
+                },
                 Err(e) => {
                     let status = match e {
                         ResolveError::MissingOutput(_) => StepStatus::SkippedDependency,
@@ -632,6 +772,7 @@ impl Runtime {
         run_id: &str,
         plan: &Plan,
         batch: &[usize],
+        budget: &BudgetState,
         slots: &mut [Option<StepOutcome>],
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
     ) {
@@ -648,8 +789,13 @@ impl Runtime {
                         break;
                     }
                     let i = batch[k];
-                    let outcome =
-                        self.run_step_guarded(i, &plan.steps[i], &plan.steps[i].args, Vec::new());
+                    let outcome = self.run_step_guarded(
+                        i,
+                        &plan.steps[i],
+                        &plan.steps[i].args,
+                        Vec::new(),
+                        budget,
+                    );
                     if tx.send((i, outcome)).is_err() {
                         break;
                     }
@@ -712,9 +858,40 @@ impl Runtime {
             output_stored_bytes: None,
             output_truncated: None,
             output_cap_bytes: None,
+            // The named skip reason rides on the status: a
+            // budget skip always traces `budget_exhausted`,
+            // whatever path resolved it (dispatch refusal or
+            // dependent cascade); every other outcome omits it.
+            skip_reason: if status == StepStatus::SkippedBudget {
+                Some("budget_exhausted".to_string())
+            } else {
+                None
+            },
             result,
             detail,
         }
+    }
+
+    /// The outcome for a step the run budget refused at
+    /// dispatch: `skipped_budget`, latency 0, no attempts, the
+    /// detail naming the limit that bit. The step is recorded
+    /// and traced exactly like a dependency skip, never
+    /// silently dropped.
+    fn budget_skipped(
+        step: usize,
+        call: &ToolCall,
+        exhausted: &BudgetExhausted,
+    ) -> StepOutcome {
+        Self::outcome(
+            step,
+            call,
+            StepStatus::SkippedBudget,
+            0.0,
+            None,
+            Some(format!("{}; step not run", exhausted.detail())),
+            Vec::new(),
+            args_hash(&call.args),
+        )
     }
 
     fn make_record(&self, run_id: &str, call: &ToolCall, outcome: &StepOutcome) -> TraceRecord {
@@ -745,6 +922,7 @@ impl Runtime {
             output_stored_bytes: outcome.output_stored_bytes,
             output_truncated: outcome.output_truncated,
             output_cap_bytes: outcome.output_cap_bytes,
+            skip_reason: outcome.skip_reason.clone(),
             detail: outcome.detail.clone(),
         }
     }
@@ -770,12 +948,22 @@ impl Runtime {
     /// the delays between them. Each attempt is recorded with
     /// its number, status, latency, and the delay slept after
     /// it.
+    ///
+    /// The first attempt's budget was reserved at dispatch,
+    /// before the step was handed to a worker. A retry attempt
+    /// is another tool call and reserves again, after its
+    /// backoff: if the run budget refuses it, the step keeps
+    /// its last attempt's outcome, with a `budget_exhausted`
+    /// note appended to its detail, and no further attempt
+    /// runs. Retries therefore cannot spend past the budget
+    /// the operator set.
     fn run_step_guarded(
         &self,
         step: usize,
         call: &ToolCall,
         args: &Value,
         resolved_from: Vec<String>,
+        budget: &BudgetState,
     ) -> StepOutcome {
         let retry = RetryConfig::effective(call, &self.policy);
         let started = Instant::now();
@@ -818,6 +1006,25 @@ impl Runtime {
             }
             if backoff_ms > 0 {
                 std::thread::sleep(Duration::from_millis(backoff_ms));
+            }
+            // The retry is another tool call: reserve budget
+            // for it after the backoff, so a wall-clock budget
+            // that elapsed during the sleep also refuses it.
+            // Refusal ends the step with this attempt's
+            // outcome; the note in the detail says a retry was
+            // owed and the budget would not pay for it.
+            if let Err(exhausted) = budget.try_reserve() {
+                let mut outcome = outcome;
+                let note = format!(
+                    "{}; retry {} not run",
+                    exhausted.detail(),
+                    attempt + 1
+                );
+                outcome.detail = Some(match outcome.detail {
+                    Some(detail) => format!("{detail}; {note}"),
+                    None => note,
+                });
+                break outcome;
             }
         };
         let mut outcome = Self::outcome(

@@ -63,6 +63,16 @@
 //!    process CPU. Both sides clone the input and measure it
 //!    (the trace records sizes either way), so the difference
 //!    is the truncation work itself.
+//! 11. Run budget: eight sequential `sleep 0.2` steps with no
+//!    budget against the same plan under `max_run_ms: 500`
+//!    and under `max_tool_calls: 3` (both cut the plan after
+//!    three sleeps; the wall-clock row also shows the
+//!    in-flight step finishing past the budget, because the
+//!    budget bounds dispatch, not execution), median and
+//!    range over interleaved repeats. Plus the check's
+//!    overhead when the budget is never hit: 1000 sequential
+//!    `list_dir` steps under a generous budget against no
+//!    budget, process CPU, interleaved.
 
 use anvil::output::cap_output;
 use anvil::plan::Plan;
@@ -1029,6 +1039,113 @@ fn bench_output() {
     }
 }
 
+fn bench_budget() {
+    let ws = std::env::temp_dir().join("anvil-bench-budget-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Eight sequential sleeps. No budget runs all eight
+    // (~1.65 s). max_run_ms 500 dispatches steps at roughly
+    // 0, 205, and 410 ms; the third sleep is in flight when
+    // the budget elapses and finishes (~615 ms wall), and
+    // the remaining five are budget-skipped. max_tool_calls
+    // 3 cuts at the same place by count. Counts are asserted
+    // every run, so the timed rows are the claimed rows.
+    let sleep_steps: Vec<Value> = (0..8)
+        .map(|_| json!({"tool": "run_command", "args": {"command": "sleep 0.2"}}))
+        .collect();
+    let sleep_plan = Plan::from_str(
+        &json!({"name": "bench-budget-sleep", "steps": sleep_steps}).to_string(),
+    )
+    .unwrap();
+    let mut wall_policy = Policy::permissive();
+    wall_policy.max_run_ms = 500;
+    let mut calls_policy = Policy::permissive();
+    calls_policy.max_tool_calls = 3;
+    let runtimes = [
+        Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap(),
+        Runtime::new(builtin_tools(), &ws, wall_policy).unwrap(),
+        Runtime::new(builtin_tools(), &ws, calls_policy).unwrap(),
+    ];
+    let expect: [(usize, usize); 3] = [(8, 0), (3, 5), (3, 5)];
+    let repeats = 5;
+    let mut walls: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for repeat in 0..repeats {
+        // Rotate the order so machine drift hits every side.
+        for slot in 0..3 {
+            let side = (repeat + slot) % 3;
+            let started = Instant::now();
+            let summary = runtimes[side].run(&sleep_plan, None);
+            walls[side].push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(
+                (summary.steps_ok, summary.steps_budget_skipped),
+                expect[side],
+                "budget bench counts changed on side {side}"
+            );
+        }
+    }
+    let labels = [
+        "8 x sleep 0.2 sequential, no budget",
+        "8 x sleep 0.2 sequential, max_run_ms 500",
+        "8 x sleep 0.2 sequential, max_tool_calls 3",
+    ];
+    println!(
+        "\nrun budget, 8 sequential sleep 0.2 steps, wall clock, median of {repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..3 {
+        let (median, lo, hi) = median_range(walls[side].clone());
+        println!(
+            "{:<44} {:>8.2} ms   range {:.2}-{:.2} ms   {} ok, {} budget-skipped",
+            labels[side], median, lo, hi, expect[side].0, expect[side].1
+        );
+    }
+
+    // Overhead when the budget is never hit: 1000 sequential
+    // list_dir steps, generous budget on both axes against no
+    // budget. Process CPU, interleaved, median of 21 runs:
+    // the difference is one elapsed check and one atomic
+    // increment per dispatch.
+    let list_steps: Vec<Value> = (0..1000)
+        .map(|_| json!({"tool": "list_dir", "args": {"path": "."}}))
+        .collect();
+    let list_plan = Plan::from_str(
+        &json!({"name": "bench-budget-overhead", "steps": list_steps}).to_string(),
+    )
+    .unwrap();
+    let mut generous = Policy::permissive();
+    generous.max_run_ms = 3_600_000;
+    generous.max_tool_calls = 1_000_000;
+    let overhead_runtimes = [
+        Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap(),
+        Runtime::new(builtin_tools(), &ws, generous).unwrap(),
+    ];
+    let overhead_repeats = 21;
+    let mut cpu: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for repeat in 0..overhead_repeats {
+        for slot in 0..2 {
+            let side = (repeat + slot) % 2;
+            let cpu_started = cpu_now_ms();
+            let summary = overhead_runtimes[side].run(&list_plan, None);
+            cpu[side].push(cpu_now_ms() - cpu_started);
+            assert_eq!(summary.steps_ok, 1000, "budget overhead bench step failed");
+            assert_eq!(summary.steps_budget_skipped, 0);
+        }
+    }
+    let overhead_labels = [
+        "no budget (baseline)",
+        "generous budget, never hit",
+    ];
+    println!(
+        "\nrun budget overhead, 1000 sequential list_dir steps, median of {overhead_repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..2 {
+        let (median, lo, hi) = median_range(cpu[side].clone());
+        println!(
+            "{:<44} {:>8.3} ms CPU   range {:.3}-{:.3} ms CPU",
+            overhead_labels[side], median, lo, hi
+        );
+    }
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -1073,5 +1190,8 @@ fn main() {
     }
     if want("output") {
         bench_output();
+    }
+    if want("budget") {
+        bench_budget();
     }
 }
