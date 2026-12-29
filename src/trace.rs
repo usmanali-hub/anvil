@@ -52,7 +52,10 @@ fn is_zero_u64(value: &u64) -> bool {
 /// carries status `skipped_budget` and
 /// `skip_reason: "budget_exhausted"`, so a scorer can tell a
 /// budget skip from a dependency skip without parsing the
-/// detail. All of these fields are omitted when absent, so
+/// detail. A step a resumed checkpoint already recorded
+/// `ok` carries status `skipped_checkpoint` and skip reason
+/// `checkpoint`, latency 0: it did not run in this run, and
+/// its stored output (never in the trace) fed dependents. All of these fields are omitted when absent, so
 /// traces of plans without dependencies, references, retries,
 /// or a budget keep their earlier shape exactly, and a step
 /// that produced no output omits the output fields.
@@ -82,9 +85,10 @@ pub struct TraceRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_cap_bytes: Option<usize>,
     /// Why a step was skipped without running, when the reason
-    /// is a named budget refusal: `budget_exhausted` on a
-    /// `skipped_budget` step. Dependency skips name their
-    /// dependency in `detail` and omit this field, as before.
+    /// has a name: `budget_exhausted` on a `skipped_budget`
+    /// step, `checkpoint` on a `skipped_checkpoint` step.
+    /// Dependency skips name their dependency in `detail`
+    /// and omit this field, as before.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skip_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

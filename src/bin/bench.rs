@@ -73,7 +73,19 @@
 //!    overhead when the budget is never hit: 1000 sequential
 //!    `list_dir` steps under a generous budget against no
 //!    budget, process CPU, interleaved.
+//! 12. Checkpoint/resume: eight sequential `sleep 0.2` steps
+//!    whose first run stops after five (the crash point,
+//!    checkpointed), then either resumes the full plan from
+//!    the checkpoint (three sleeps left) or restarts the
+//!    full plan from scratch (eight sleeps again); total
+//!    wall clock of first run plus second run, median and
+//!    range over interleaved repeats, counts asserted. Plus
+//!    the checkpoint write's overhead when nothing crashes:
+//!    1000 sequential `list_dir` steps checkpointing every
+//!    step (flush and sync per record) against no
+//!    checkpoint, interleaved.
 
+use anvil::checkpoint::CheckpointOptions;
 use anvil::output::cap_output;
 use anvil::plan::Plan;
 use anvil::policy::Policy;
@@ -1146,6 +1158,159 @@ fn bench_budget() {
     }
 }
 
+fn bench_checkpoint() {
+    let ws = std::env::temp_dir().join("anvil-bench-checkpoint-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+
+    // Eight sequential sleeps. The first run is the same in
+    // both arms: the first five steps, checkpointed, as if
+    // the process then crashed. The resume arm runs the full
+    // plan resuming from that checkpoint (five
+    // skipped_checkpoint, three sleeps execute); the restart
+    // arm runs the full plan from scratch with a fresh
+    // checkpoint (eight sleeps execute). The timed figure is
+    // the total of both runs — what the crash cost end to
+    // end — so the baseline carries the five wasted sleeps.
+    let sleep_step = |i: usize| {
+        json!({"id": format!("s{i}"), "tool": "run_command",
+               "args": {"command": "sleep 0.2"}})
+    };
+    let partial_plan = Plan::from_str(
+        &json!({"name": "bench-checkpoint-partial",
+                "steps": (0..5).map(sleep_step).collect::<Vec<_>>()})
+        .to_string(),
+    )
+    .unwrap();
+    let full_plan = Plan::from_str(
+        &json!({"name": "bench-checkpoint-full",
+                "steps": (0..8).map(sleep_step).collect::<Vec<_>>()})
+        .to_string(),
+    )
+    .unwrap();
+    let ckpt = ws.join("ckpt.jsonl");
+    let repeats = 5;
+    let mut totals: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for repeat in 0..repeats {
+        // Rotate the order so machine drift hits both arms.
+        for slot in 0..2 {
+            let arm = (repeat + slot) % 2;
+            let started = Instant::now();
+            let first = runtime
+                .run_with_options(
+                    &partial_plan,
+                    None,
+                    None,
+                    &CheckpointOptions {
+                        checkpoint: Some(ckpt.clone()),
+                        resume: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(first.steps_ok, 5, "checkpoint bench first run failed");
+            let second = if arm == 0 {
+                runtime
+                    .run_with_options(
+                        &full_plan,
+                        None,
+                        None,
+                        &CheckpointOptions {
+                            checkpoint: Some(ckpt.clone()),
+                            resume: Some(ckpt.clone()),
+                        },
+                    )
+                    .unwrap()
+            } else {
+                runtime
+                    .run_with_options(
+                        &full_plan,
+                        None,
+                        None,
+                        &CheckpointOptions {
+                            checkpoint: Some(ckpt.clone()),
+                            resume: None,
+                        },
+                    )
+                    .unwrap()
+            };
+            totals[arm].push(started.elapsed().as_secs_f64() * 1000.0);
+            if arm == 0 {
+                assert_eq!(second.steps_checkpoint_skipped, 5);
+                assert_eq!(second.steps_ok, 3, "resume arm should execute three sleeps");
+            } else {
+                assert_eq!(second.steps_checkpoint_skipped, 0);
+                assert_eq!(second.steps_ok, 8, "restart arm should execute eight sleeps");
+            }
+            assert!(second.checkpoint_error.is_none());
+        }
+    }
+    let labels = [
+        "crash after 5 of 8 sleeps, resume from checkpoint",
+        "crash after 5 of 8 sleeps, restart from scratch (baseline)",
+    ];
+    println!(
+        "\ncheckpoint/resume, 8 sequential sleep 0.2 steps, first run stops after 5, total wall clock of both runs, median of {repeats} interleaved repeats, full runtime path"
+    );
+    for arm in 0..2 {
+        let (median, lo, hi) = median_range(totals[arm].clone());
+        println!(
+            "{:<58} {:>8.2} ms   range {:.2}-{:.2} ms",
+            labels[arm], median, lo, hi
+        );
+    }
+
+    // Overhead when nothing crashes: 1000 sequential
+    // list_dir steps, checkpointing every completed step
+    // (serialize, append, flush, sync per record) against
+    // no checkpoint. Wall clock, interleaved, median of 11:
+    // the sync is IO wait, so CPU time would hide the cost
+    // being priced.
+    let list_steps: Vec<Value> = (0..1000)
+        .map(|_| json!({"tool": "list_dir", "args": {"path": "."}}))
+        .collect();
+    let list_plan = Plan::from_str(
+        &json!({"name": "bench-checkpoint-overhead", "steps": list_steps}).to_string(),
+    )
+    .unwrap();
+    let overhead_repeats = 11;
+    let mut walls: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for repeat in 0..overhead_repeats {
+        for slot in 0..2 {
+            let side = (repeat + slot) % 2;
+            let options = if side == 0 {
+                CheckpointOptions::default()
+            } else {
+                CheckpointOptions {
+                    checkpoint: Some(ckpt.clone()),
+                    resume: None,
+                }
+            };
+            let started = Instant::now();
+            let summary = runtime
+                .run_with_options(&list_plan, None, None, &options)
+                .unwrap();
+            walls[side].push(started.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(summary.steps_ok, 1000, "checkpoint overhead bench step failed");
+            assert!(summary.checkpoint_error.is_none());
+        }
+    }
+    let overhead_labels = [
+        "no checkpoint (baseline)",
+        "checkpoint every step (flush + sync per record)",
+    ];
+    println!(
+        "\ncheckpoint overhead, 1000 sequential list_dir steps, wall clock, median of {overhead_repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..2 {
+        let (median, lo, hi) = median_range(walls[side].clone());
+        println!(
+            "{:<48} {:>8.3} ms   range {:.3}-{:.3} ms",
+            overhead_labels[side], median, lo, hi
+        );
+    }
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -1193,5 +1358,8 @@ fn main() {
     }
     if want("budget") {
         bench_budget();
+    }
+    if want("checkpoint") {
+        bench_checkpoint();
     }
 }

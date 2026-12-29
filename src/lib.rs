@@ -48,9 +48,17 @@
 //! dispatched after the budget is exhausted is recorded
 //! `skipped_budget` with reason `budget_exhausted`, dependents
 //! included, and a retry the budget refuses does not run;
-//! in-flight steps are not preempted.
+//! in-flight steps are not preempted. A run can checkpoint
+//! each completed step to a JSONL file, flushed per record,
+//! and a later run can resume from it: steps recorded `ok`
+//! are skipped (`skipped_checkpoint`) with their stored
+//! outputs feeding dependents, every other step re-runs
+//! through the same policy gate and sandbox, and a missing
+//! or foreign checkpoint is an error before anything
+//! executes (see `checkpoint.rs`).
 
 pub mod budget;
+pub mod checkpoint;
 pub mod output;
 pub mod plan;
 pub mod policy;
@@ -64,6 +72,7 @@ pub mod trace;
 pub mod validate;
 
 pub use budget::{effective_budget, BudgetExhausted, BudgetState, RunBudget};
+pub use checkpoint::{load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord};
 pub use plan::{Plan, PlanError, ToolCall};
 pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
 pub use output::{cap_output, effective_cap, OutputInfo};

@@ -1,4 +1,7 @@
 use crate::budget::{effective_budget, BudgetExhausted, BudgetState};
+use crate::checkpoint::{
+    load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord, CheckpointWriter,
+};
 use crate::output::{cap_output, effective_cap, OutputInfo};
 use crate::plan::{Plan, ToolCall};
 use crate::policy::Policy;
@@ -33,6 +36,14 @@ pub enum StepStatus {
     /// skip reason `budget_exhausted` and a detail naming the
     /// limit that bit.
     SkippedBudget,
+    /// The step was not run because a checkpoint loaded with
+    /// `--resume` records it completed `ok` in an earlier
+    /// run. Its stored output is the outcome's result and
+    /// feeds dependents exactly as a fresh `ok` output
+    /// would; the step itself did not execute in this run,
+    /// consumed no budget, and is counted separately from
+    /// `ok`. See `checkpoint.rs`.
+    SkippedCheckpoint,
 }
 
 impl StepStatus {
@@ -45,6 +56,7 @@ impl StepStatus {
             StepStatus::UnknownTool => "unknown_tool",
             StepStatus::SkippedDependency => "skipped_dependency",
             StepStatus::SkippedBudget => "skipped_budget",
+            StepStatus::SkippedCheckpoint => "skipped_checkpoint",
         }
     }
 }
@@ -106,8 +118,9 @@ pub struct StepOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_cap_bytes: Option<usize>,
     /// Why a step was skipped without running, when the
-    /// reason is a named budget refusal: `budget_exhausted`
-    /// on a `skipped_budget` step, in the outcome and the
+    /// reason has a name: `budget_exhausted` on a
+    /// `skipped_budget` step, `checkpoint` on a
+    /// `skipped_checkpoint` step, in the outcome and the
     /// trace. Dependency skips omit it and name their
     /// dependency in `detail`, as before.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,8 +172,91 @@ pub struct RunSummary {
     /// Also counted under their final status above; this is
     /// not a separate outcome.
     pub steps_truncated: usize,
+    /// Steps not executed because a resumed checkpoint
+    /// records them `ok` from an earlier run. Their own
+    /// count, never folded into `steps_ok`: they did not
+    /// run in this run, and a caller must be able to tell a
+    /// resumed plan from a freshly executed one.
+    pub steps_checkpoint_skipped: usize,
+    /// The first checkpoint write failure, if any. The run
+    /// itself completed, but its checkpoint may be missing
+    /// records, so a later resume could re-run steps this
+    /// run finished. Absent when checkpointing was off or
+    /// every record landed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint_error: Option<String>,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
+}
+
+/// Checkpoint state for one run: the writer appending a
+/// flushed record per resolved step, the `ok` records a
+/// resumed checkpoint contributes (by step index), and the
+/// first write failure, kept for the summary. Owned by the
+/// coordinator / collecting thread, so writes are serial
+/// even when steps complete in parallel.
+struct CheckpointState {
+    writer: Option<CheckpointWriter>,
+    resumed: HashMap<usize, CheckpointRecord>,
+    error: Option<String>,
+}
+
+impl CheckpointState {
+    /// Append this outcome's checkpoint record, flushed and
+    /// synced before returning, so a crash after this point
+    /// keeps the step. Called before the sink fires, so a
+    /// live observer reading the checkpoint file already
+    /// sees the record. A `skipped_checkpoint` outcome writes
+    /// nothing: its `ok` record already stands in the file,
+    /// and overwriting it with a skip would make a second
+    /// resume re-run the step. A write failure is kept, not
+    /// fatal: the run's work is real even if its checkpoint
+    /// is not, and the summary reports the failure.
+    fn record(&mut self, outcome: &StepOutcome) {
+        if outcome.status == StepStatus::SkippedCheckpoint {
+            return;
+        }
+        if let Some(writer) = self.writer.as_mut() {
+            let record = CheckpointRecord {
+                step: outcome.step,
+                id: outcome.id.clone(),
+                tool: outcome.tool.clone(),
+                status: outcome.status.as_str().to_string(),
+                output: outcome.result.clone(),
+                attempts: outcome.attempts.len(),
+                detail: outcome.detail.clone(),
+            };
+            if let Err(e) = writer.write(&record) {
+                if self.error.is_none() {
+                    self.error = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// The outcome for a step a resumed checkpoint records
+    /// `ok`: `skipped_checkpoint`, latency 0 (it did not run
+    /// in this run), no attempts, the stored output as its
+    /// result so dependents reference it exactly as a fresh
+    /// output. Output size accounting is omitted: the stored
+    /// value is the capped output of the earlier run, and
+    /// this run did not measure an original.
+    fn resumed_outcome(&self, step: usize, call: &ToolCall) -> Option<StepOutcome> {
+        let record = self.resumed.get(&step)?;
+        Some(Runtime::outcome(
+            step,
+            call,
+            StepStatus::SkippedCheckpoint,
+            0.0,
+            record.output.clone(),
+            Some(format!(
+                "checkpoint: step completed ok in an earlier run ({} attempt(s)); skipped on resume, stored output reused",
+                record.attempts
+            )),
+            Vec::new(),
+            args_hash(&call.args),
+        ))
+    }
 }
 
 pub struct Runtime {
@@ -270,8 +366,38 @@ impl Runtime {
         &self,
         plan: &Plan,
         trace_path: Option<&Path>,
-        mut sink: Option<&mut dyn FnMut(&TraceRecord)>,
+        sink: Option<&mut dyn FnMut(&TraceRecord)>,
     ) -> RunSummary {
+        self.run_with_options(plan, trace_path, sink, &CheckpointOptions::default())
+            .expect("no checkpoint options cannot fail to load")
+    }
+
+    /// Execute a plan with checkpoint/resume options (see
+    /// `checkpoint.rs`). The resume file, when named, is
+    /// loaded and validated against the plan before anything
+    /// executes: a missing file, a corrupt non-final line, a
+    /// record naming a step the plan does not carry, or a
+    /// tool mismatch is an `Err` and no step runs. Steps the
+    /// checkpoint records `ok` are recorded
+    /// `skipped_checkpoint` without executing, consuming no
+    /// budget, and their stored outputs feed dependents;
+    /// every other step executes through the ordinary policy
+    /// gate and sandbox, so a checkpoint grants no
+    /// permission. When a checkpoint file is named, every
+    /// step this run resolves (except checkpoint-skipped
+    /// steps, whose `ok` record already stands) appends a
+    /// flushed record as it completes — truncated first for
+    /// a fresh run, appended when resuming so history
+    /// accumulates and the last record per step wins. A
+    /// checkpoint write failure does not abort the run; it
+    /// is reported in the summary's `checkpoint_error`.
+    pub fn run_with_options(
+        &self,
+        plan: &Plan,
+        trace_path: Option<&Path>,
+        mut sink: Option<&mut dyn FnMut(&TraceRecord)>,
+        options: &CheckpointOptions,
+    ) -> Result<RunSummary, CheckpointError> {
         let run_id = format!(
             "run-{}",
             std::time::SystemTime::now()
@@ -287,11 +413,73 @@ impl Runtime {
         let budget = BudgetState::new(effective_budget(plan, &self.policy), started);
         let mut slots: Vec<Option<StepOutcome>> =
             (0..plan.steps.len()).map(|_| None).collect();
+        // Load and validate the resume checkpoint before
+        // anything executes, and open the checkpoint writer
+        // (appending when resuming, truncating for a fresh
+        // run) before the first step, so an unwritable
+        // checkpoint path fails the run up front instead of
+        // after side effects. Only `ok` records skip a step;
+        // the rest are history and the step re-runs.
+        let resumed: HashMap<usize, CheckpointRecord> = match &options.resume {
+            Some(path) => load_checkpoint(path, plan)?
+                .into_iter()
+                .filter(|(_, record)| record.status == "ok")
+                .collect(),
+            None => HashMap::new(),
+        };
+        let mut checkpoint = CheckpointState {
+            writer: match &options.checkpoint {
+                Some(path) => Some(CheckpointWriter::open(path, options.resume.is_some())?),
+                None => None,
+            },
+            resumed,
+            error: None,
+        };
+        // Resuming from one file and checkpointing to another:
+        // seed the new file with the resumed `ok` records
+        // first, in step order, or the skipped steps would
+        // have no record in it and a later resume from the new
+        // file would re-run them. Same file needs no seed:
+        // the records already stand in it.
+        if let (Some(resume_path), Some(checkpoint_path)) =
+            (&options.resume, &options.checkpoint)
+        {
+            if resume_path != checkpoint_path {
+                let mut seeded: Vec<usize> = checkpoint.resumed.keys().copied().collect();
+                seeded.sort_unstable();
+                for index in seeded {
+                    let record = checkpoint.resumed[&index].clone();
+                    if let Some(writer) = checkpoint.writer.as_mut() {
+                        if let Err(e) = writer.write(&record) {
+                            if checkpoint.error.is_none() {
+                                checkpoint.error = Some(e.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if plan.has_dependencies() || plan.has_references() {
-            self.run_dag(&run_id, plan, &budget, &mut slots, &mut writer, &mut sink);
+            self.run_dag(
+                &run_id,
+                plan,
+                &budget,
+                &mut slots,
+                &mut writer,
+                &mut sink,
+                &mut checkpoint,
+            );
         } else {
-            self.run_batches(&run_id, plan, &budget, &mut slots, &mut writer, &mut sink);
+            self.run_batches(
+                &run_id,
+                plan,
+                &budget,
+                &mut slots,
+                &mut writer,
+                &mut sink,
+                &mut checkpoint,
+            );
         }
 
         let outcomes: Vec<StepOutcome> = slots
@@ -306,6 +494,7 @@ impl Runtime {
         let steps_timeout = count(StepStatus::Timeout);
         let steps_skipped = count(StepStatus::SkippedDependency);
         let steps_budget_skipped = count(StepStatus::SkippedBudget);
+        let steps_checkpoint_skipped = count(StepStatus::SkippedCheckpoint);
         // Unknown-tool steps count as failed, as before; skipped
         // steps (dependency and budget alike) are their own
         // counts, never folded into failed.
@@ -314,13 +503,14 @@ impl Runtime {
             - steps_denied
             - steps_timeout
             - steps_skipped
-            - steps_budget_skipped;
+            - steps_budget_skipped
+            - steps_checkpoint_skipped;
         let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
         let steps_truncated = outcomes
             .iter()
             .filter(|o| o.output_truncated == Some(true))
             .count();
-        RunSummary {
+        Ok(RunSummary {
             run_id,
             plan_name: plan.name.clone(),
             steps_total: outcomes.len(),
@@ -335,9 +525,11 @@ impl Runtime {
             tool_calls_dispatched: budget.dispatched(),
             steps_retried,
             steps_truncated,
+            steps_checkpoint_skipped,
+            checkpoint_error: checkpoint.error,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
-        }
+        })
     }
 
     /// Group/barrier scheduling for plans without `depends_on`:
@@ -350,6 +542,7 @@ impl Runtime {
         slots: &mut [Option<StepOutcome>],
         writer: &mut Option<TraceWriter>,
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+        checkpoint: &mut CheckpointState,
     ) {
         for batch in plan.execution_batches() {
             // Budget reservation for the whole batch, in
@@ -367,10 +560,20 @@ impl Runtime {
             // not preempted.
             let mut reserved: Vec<usize> = Vec::new();
             for &i in &batch {
+                // A step the resumed checkpoint records ok
+                // does not execute and consumes no budget.
+                if let Some(outcome) = checkpoint.resumed_outcome(i, &plan.steps[i]) {
+                    if let Some(s) = sink.as_deref_mut() {
+                        s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                    }
+                    slots[i] = Some(outcome);
+                    continue;
+                }
                 match budget.try_reserve() {
                     Ok(()) => reserved.push(i),
                     Err(exhausted) => {
                         let outcome = Self::budget_skipped(i, &plan.steps[i], &exhausted);
+                        checkpoint.record(&outcome);
                         if let Some(s) = sink.as_deref_mut() {
                             s(&self.make_record(run_id, &plan.steps[i], &outcome));
                         }
@@ -387,12 +590,13 @@ impl Runtime {
                     Vec::new(),
                     budget,
                 );
+                checkpoint.record(&outcome);
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
                 slots[i] = Some(outcome);
             } else if !reserved.is_empty() {
-                self.run_batch(run_id, plan, &reserved, budget, slots, sink);
+                self.run_batch(run_id, plan, &reserved, budget, slots, sink, checkpoint);
             }
             // The trace file is written batch by batch, in step-index
             // order, once the batch has finished.
@@ -443,6 +647,7 @@ impl Runtime {
         slots: &mut [Option<StepOutcome>],
         writer: &mut Option<TraceWriter>,
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+        checkpoint: &mut CheckpointState,
     ) {
         let n = plan.steps.len();
         let deps = plan.dependency_indices();
@@ -509,11 +714,38 @@ impl Runtime {
             // dependents skip exactly as for a failed step.
             let mut local: VecDeque<(usize, StepOutcome)> = VecDeque::new();
 
+            // Steps the resumed checkpoint records ok are
+            // resolved before anything dispatches: recorded
+            // `skipped_checkpoint` in step-index order, their
+            // stored outputs seeded for reference
+            // substitution, and their dependents' dependency
+            // counts decremented exactly as if they had just
+            // completed ok — because, in the earlier run,
+            // they did. They consume no budget and write no
+            // new checkpoint record.
+            let mut resolved = 0usize;
+            for i in 0..n {
+                if let Some(outcome) = checkpoint.resumed_outcome(i, &plan.steps[i]) {
+                    if let (Some(id), Some(result)) = (&plan.steps[i].id, &outcome.result) {
+                        outputs.insert(id.clone(), result.clone());
+                    }
+                    if let Some(s) = sink.as_deref_mut() {
+                        s(&self.make_record(run_id, &plan.steps[i], &outcome));
+                    }
+                    slots[i] = Some(outcome);
+                    resolved += 1;
+                    for &d in &dependents[i] {
+                        remaining[d] -= 1;
+                    }
+                }
+            }
+
             // Roots first, in step-index order.
-            let roots: Vec<usize> = (0..n).filter(|&i| remaining[i] == 0).collect();
+            let roots: Vec<usize> = (0..n)
+                .filter(|&i| remaining[i] == 0 && slots[i].is_none())
+                .collect();
             Self::dispatch_ready(&queue, plan, budget, &outputs, &roots, &mut local);
 
-            let mut resolved = 0usize;
             let mut next_trace = 0usize;
             while resolved < n {
                 let (i, outcome) = match local.pop_front() {
@@ -529,6 +761,7 @@ impl Runtime {
                         outputs.insert(id.clone(), result.clone());
                     }
                 }
+                checkpoint.record(&outcome);
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
@@ -611,6 +844,7 @@ impl Runtime {
                                 Vec::new(),
                                 args_hash(&plan.steps[d].args),
                             );
+                            checkpoint.record(&outcome);
                             if let Some(s) = sink.as_deref_mut() {
                                 s(&self.make_record(run_id, &plan.steps[d], &outcome));
                             }
@@ -658,6 +892,7 @@ impl Runtime {
                         Vec::new(),
                         args_hash(&plan.steps[i].args),
                     );
+                    checkpoint.record(&outcome);
                     if let Some(s) = sink.as_deref_mut() {
                         s(&self.make_record(run_id, &plan.steps[i], &outcome));
                     }
@@ -775,6 +1010,7 @@ impl Runtime {
         budget: &BudgetState,
         slots: &mut [Option<StepOutcome>],
         sink: &mut Option<&mut dyn FnMut(&TraceRecord)>,
+        checkpoint: &mut CheckpointState,
     ) {
         let workers = self.policy.max_workers.min(batch.len());
         let next = AtomicUsize::new(0);
@@ -803,6 +1039,7 @@ impl Runtime {
             }
             drop(tx);
             for (i, outcome) in rx {
+                checkpoint.record(&outcome);
                 if let Some(s) = sink.as_deref_mut() {
                     s(&self.make_record(run_id, &plan.steps[i], &outcome));
                 }
@@ -814,7 +1051,7 @@ impl Runtime {
         // than silently dropped.
         for &i in batch {
             if slots[i].is_none() {
-                slots[i] = Some(Self::outcome(
+                let outcome = Self::outcome(
                     i,
                     &plan.steps[i],
                     StepStatus::Failed,
@@ -823,7 +1060,9 @@ impl Runtime {
                     Some("step thread ended without a result".to_string()),
                     Vec::new(),
                     args_hash(&plan.steps[i].args),
-                ));
+                );
+                checkpoint.record(&outcome);
+                slots[i] = Some(outcome);
             }
         }
     }
@@ -862,10 +1101,10 @@ impl Runtime {
             // budget skip always traces `budget_exhausted`,
             // whatever path resolved it (dispatch refusal or
             // dependent cascade); every other outcome omits it.
-            skip_reason: if status == StepStatus::SkippedBudget {
-                Some("budget_exhausted".to_string())
-            } else {
-                None
+            skip_reason: match status {
+                StepStatus::SkippedBudget => Some("budget_exhausted".to_string()),
+                StepStatus::SkippedCheckpoint => Some("checkpoint".to_string()),
+                _ => None,
             },
             result,
             detail,

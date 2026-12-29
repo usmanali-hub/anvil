@@ -1,3 +1,4 @@
+use anvil::checkpoint::CheckpointOptions;
 use anvil::plan::Plan;
 use anvil::policy::Policy;
 use anvil::report;
@@ -9,7 +10,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream]\n  anvil validate <plan.json> [--workspace <DIR>] [--policy <policy.json>] [--json]\n  anvil report <trace.jsonl> [--compare <old-trace.jsonl>] [--slowest <N>] [--json]\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n  validate  dry run: check a plan against the policy without executing\n            any step or creating any file; exit 1 on errors, 0 on\n            warnings only (--json prints the report as JSON)\n  report    summarize a trace: per-tool outcomes and latency,\n            slowest steps, retries. --compare diffs it against an\n            older trace (deltas are new minus old); --slowest sets\n            the slowest-steps list length (default 5); --json\n            prints the report or comparison as JSON\n"
+    "anvil - a fast, safe agent runtime in Rust\n\nUSAGE:\n  anvil run <plan.json> --workspace <DIR> [--policy <policy.json>] [--trace <trace.jsonl>] [--stream] [--checkpoint <ckpt.jsonl>] [--resume <ckpt.jsonl>]\n  anvil validate <plan.json> [--workspace <DIR>] [--policy <policy.json>] [--json]\n  anvil report <trace.jsonl> [--compare <old-trace.jsonl>] [--slowest <N>] [--json]\n  anvil tools\n\n  --stream  print each step's trace JSON line to stdout as the step\n            completes (completion order), in addition to the trace file\n  --checkpoint <file>\n            append a flushed checkpoint record per completed step;\n            truncated first on a fresh run, appended when resuming\n  --resume <file>\n            load a checkpoint first: steps recorded ok are skipped\n            (skipped_checkpoint) and their stored outputs feed\n            dependents; every other step re-runs through the policy\n            gate and sandbox. A missing or foreign checkpoint is an\n            error and nothing executes\n  validate  dry run: check a plan against the policy without executing\n            any step or creating any file; exit 1 on errors, 0 on\n            warnings only (--json prints the report as JSON)\n  report    summarize a trace: per-tool outcomes and latency,\n            slowest steps, retries. --compare diffs it against an\n            older trace (deltas are new minus old); --slowest sets\n            the slowest-steps list length (default 5); --json\n            prints the report or comparison as JSON\n"
 }
 
 fn main() -> ExitCode {
@@ -227,6 +228,8 @@ fn run_cmd(args: &[String]) -> ExitCode {
     let mut workspace: Option<PathBuf> = None;
     let mut policy_path: Option<PathBuf> = None;
     let mut trace_path: Option<PathBuf> = None;
+    let mut checkpoint_path: Option<PathBuf> = None;
+    let mut resume_path: Option<PathBuf> = None;
     let mut stream = false;
 
     let mut i = 0;
@@ -243,6 +246,14 @@ fn run_cmd(args: &[String]) -> ExitCode {
             "--trace" => {
                 i += 1;
                 trace_path = args.get(i).map(PathBuf::from);
+            }
+            "--checkpoint" => {
+                i += 1;
+                checkpoint_path = args.get(i).map(PathBuf::from);
+            }
+            "--resume" => {
+                i += 1;
+                resume_path = args.get(i).map(PathBuf::from);
             }
             "--stream" => {
                 stream = true;
@@ -293,6 +304,10 @@ fn run_cmd(args: &[String]) -> ExitCode {
         }
     };
 
+    let options = CheckpointOptions {
+        checkpoint: checkpoint_path,
+        resume: resume_path,
+    };
     let summary = if stream {
         let stdout = std::io::stdout();
         let mut sink = |record: &anvil::trace::TraceRecord| {
@@ -300,9 +315,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
             let _ = writeln!(lock, "{}", record.to_json_line());
             let _ = lock.flush();
         };
-        runtime.run_with_sink(&plan, trace_path.as_deref(), Some(&mut sink))
+        runtime.run_with_options(&plan, trace_path.as_deref(), Some(&mut sink), &options)
     } else {
-        runtime.run(&plan, trace_path.as_deref())
+        runtime.run_with_options(&plan, trace_path.as_deref(), None, &options)
+    };
+    // A resume checkpoint that cannot be loaded or validated
+    // against the plan fails before anything executes.
+    let summary = match summary {
+        Ok(summary) => summary,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
     };
     for outcome in &summary.outcomes {
         // The attempt count appears only on a step that took
@@ -340,12 +364,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
             truncated
         );
     }
-    // The skipped, budget-skipped, retried, and truncated
-    // counts appear only when a plan actually skipped,
-    // budget-skipped, retried, or truncated steps, so output
-    // for other plans is unchanged.
+    // The skipped, budget-skipped, checkpoint-skipped,
+    // retried, and truncated counts appear only when a plan
+    // actually skipped, budget-skipped, checkpoint-skipped,
+    // retried, or truncated steps, so output for other plans
+    // is unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
+    } else {
+        String::new()
+    };
+    let checkpoint_skipped = if summary.steps_checkpoint_skipped > 0 {
+        format!(", {} checkpoint-skipped", summary.steps_checkpoint_skipped)
     } else {
         String::new()
     };
@@ -365,7 +395,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         String::new()
     };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -374,6 +404,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         summary.steps_timeout,
         skipped,
         budget_skipped,
+        checkpoint_skipped,
         retried,
         truncated,
         summary.total_latency_ms
@@ -383,7 +414,18 @@ fn run_cmd(args: &[String]) -> ExitCode {
     // not read a cut-short run as success. (A dependency skip
     // already implies a failed, denied, or timed-out step
     // upstream of it.)
-    if summary.steps_failed > 0 || summary.steps_timeout > 0 || summary.steps_budget_skipped > 0 {
+    // A checkpoint write failure means the run finished but
+    // its checkpoint may be missing records: say so and exit
+    // nonzero, so a caller does not resume from it trusting
+    // it is complete.
+    if let Some(error) = &summary.checkpoint_error {
+        eprintln!("checkpoint write failed: {error}");
+    }
+    if summary.steps_failed > 0
+        || summary.steps_timeout > 0
+        || summary.steps_budget_skipped > 0
+        || summary.checkpoint_error.is_some()
+    {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
