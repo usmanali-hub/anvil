@@ -84,6 +84,16 @@
 //!    1000 sequential `list_dir` steps checkpointing every
 //!    step (flush and sync per record) against no
 //!    checkpoint, interleaved.
+//! 13. hash_file: SHA-256 throughput on a 64 MiB file through
+//!    the full runtime path (streamed in 64 KiB chunks),
+//!    against `sha256sum` on the same file when available
+//!    (process spawn included; the digests are asserted equal
+//!    every repeat), and against the raw in-memory hasher on
+//!    the same bytes, which separates the compression core
+//!    from file IO. Median and range over interleaved repeats.
+//!    The hasher is portable std-only Rust with no SHA-NI or
+//!    SIMD, so the gap to sha256sum on a CPU with SHA
+//!    extensions is expected and reported, not hidden.
 
 use anvil::checkpoint::CheckpointOptions;
 use anvil::output::cap_output;
@@ -91,6 +101,7 @@ use anvil::plan::Plan;
 use anvil::policy::Policy;
 use anvil::report::{compare, render, render_comparison, render_json, summarize};
 use anvil::runtime::Runtime;
+use anvil::sha256::{to_hex, Sha256};
 use anvil::tools::builtin_tools;
 use anvil::validate::{validate_plan, validate_plan_text};
 use serde_json::{json, Value};
@@ -1311,6 +1322,107 @@ fn bench_checkpoint() {
     }
 }
 
+fn bench_hash() {
+    let ws = std::env::temp_dir().join("anvil-bench-hash-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    // 64 MiB of deterministic pseudo-random bytes (xorshift),
+    // written once; every arm hashes the same file/bytes and
+    // the digests must agree, so a fast-but-wrong arm fails
+    // the bench instead of winning it.
+    let size: usize = 64 * 1024 * 1024;
+    let mut data = vec![0u8; size];
+    let mut state: u64 = 0x9e3779b97f4a7c15;
+    for chunk in data.chunks_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        chunk.copy_from_slice(&state.to_le_bytes()[..chunk.len()]);
+    }
+    let file = ws.join("big.bin");
+    std::fs::write(&file, &data).unwrap();
+
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::default()).unwrap();
+    let plan = Plan::from_str(
+        &json!({"name": "bench-hash",
+                "steps": [{"tool": "hash_file", "args": {"path": "big.bin"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    let sha256sum_available = std::process::Command::new("sha256sum")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let repeats = 7;
+    // Arms: 0 hash_file via runtime, 1 sha256sum, 2 in-memory.
+    let mut walls: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut expected: Option<String> = None;
+    for repeat in 0..repeats {
+        for slot in 0..3 {
+            let arm = (repeat + slot) % 3;
+            if arm == 1 && !sha256sum_available {
+                continue;
+            }
+            let started = Instant::now();
+            let digest = match arm {
+                0 => {
+                    let summary = runtime.run(&plan, None);
+                    assert_eq!(summary.steps_ok, 1, "hash_file bench step failed");
+                    let result = summary.outcomes[0].result.clone().unwrap();
+                    assert_eq!(result["bytes"], size);
+                    result["sha256"].as_str().unwrap().to_string()
+                }
+                1 => {
+                    let out = std::process::Command::new("sha256sum")
+                        .arg(&file)
+                        .output()
+                        .unwrap();
+                    assert!(out.status.success(), "sha256sum failed");
+                    String::from_utf8_lossy(&out.stdout)
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .to_string()
+                }
+                _ => {
+                    let mut hasher = Sha256::new();
+                    for chunk in data.chunks(64 * 1024) {
+                        hasher.update(chunk);
+                    }
+                    to_hex(&hasher.finalize())
+                }
+            };
+            walls[arm].push(started.elapsed().as_secs_f64() * 1000.0);
+            match &expected {
+                None => expected = Some(digest),
+                Some(e) => assert_eq!(&digest, e, "digest mismatch in arm {arm}"),
+            }
+        }
+    }
+    let labels = [
+        "hash_file, full runtime path (64 KiB chunks)",
+        "sha256sum (baseline, spawn included)",
+        "in-memory hasher, same bytes (no file IO)",
+    ];
+    println!(
+        "\nhash_file throughput, 64 MiB file, wall clock, median of {repeats} interleaved repeats, digests asserted equal"
+    );
+    for arm in 0..3 {
+        if walls[arm].is_empty() {
+            println!("{:<46} not available on this machine", labels[arm]);
+            continue;
+        }
+        let (median, lo, hi) = median_range(walls[arm].clone());
+        let mib_per_s = (size as f64 / (1024.0 * 1024.0)) / (median / 1000.0);
+        println!(
+            "{:<46} {:>8.2} ms   range {:.2}-{:.2} ms   {:>7.1} MiB/s",
+            labels[arm], median, lo, hi, mib_per_s
+        );
+    }
+}
+
 fn main() {
     // With no argument every section runs. A section name runs
     // only that section, so one increment's numbers can be
@@ -1361,5 +1473,8 @@ fn main() {
     }
     if want("checkpoint") {
         bench_checkpoint();
+    }
+    if want("hash") {
+        bench_hash();
     }
 }

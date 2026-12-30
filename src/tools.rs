@@ -1,5 +1,6 @@
 use crate::policy::{Permission, Policy};
 use crate::sandbox::Sandbox;
+use crate::sha256::{to_hex, Sha256};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -121,6 +122,75 @@ impl Tool for ReadFile {
         let content = std::fs::read_to_string(&path)
             .map_err(|e| ToolError::Failed(format!("read {}: {e}", path.display())))?;
         Ok(json!({ "path": get_str(args, "path")?, "bytes": content.len(), "content": content }))
+    }
+}
+
+// ---------- hash_file ----------
+
+/// Read chunk for `hash_file`: the file is streamed through the
+/// hasher this many bytes at a time, so memory stays constant
+/// whatever the file size.
+pub const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+pub struct HashFile;
+
+impl Tool for HashFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hash_file",
+            description: "SHA-256 digest (hex) and byte count of a file inside the workspace, streamed in chunks",
+            permission: Permission::ReadOnly,
+            args: vec![ArgSpec {
+                name: "path",
+                kind: "string",
+                required: true,
+                description: "Path relative to the workspace",
+            }],
+        }
+    }
+
+    fn run(&self, args: &Value, sandbox: &Sandbox, _policy: &Policy, _step_timeout_ms: Option<u64>) -> ToolResult {
+        validate_args(&self.spec(), args)?;
+        let rel = get_str(args, "path")?;
+        let path = sandbox.resolve(rel).map_err(ToolError::Denied)?;
+        // A directory (or fifo, device, socket) has no byte
+        // stream to hash; say so instead of opening it and
+        // failing obscurely, or worse, blocking on a fifo.
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| ToolError::Failed(format!("hash {}: {e}", path.display())))?;
+        if meta.is_dir() {
+            return Err(ToolError::Failed(format!(
+                "hash {}: is a directory, not a file",
+                path.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(ToolError::Failed(format!(
+                "hash {}: not a regular file",
+                path.display()
+            )));
+        }
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| ToolError::Failed(format!("hash {}: {e}", path.display())))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; HASH_CHUNK_BYTES];
+        let mut bytes: u64 = 0;
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|e| ToolError::Failed(format!("hash {}: {e}", path.display())))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            bytes += read as u64;
+        }
+        Ok(json!({
+            "path": rel,
+            "algorithm": "sha256",
+            "sha256": to_hex(&hasher.finalize()),
+            "bytes": bytes,
+        }))
     }
 }
 
@@ -564,6 +634,7 @@ impl ToolRegistry {
 pub fn builtin_tools() -> ToolRegistry {
     let mut reg = ToolRegistry::new();
     reg.register(Box::new(ReadFile));
+    reg.register(Box::new(HashFile));
     reg.register(Box::new(WriteFile));
     reg.register(Box::new(ListDir));
     reg.register(Box::new(SearchText));

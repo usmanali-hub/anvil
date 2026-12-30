@@ -55,7 +55,12 @@
 //! outputs feeding dependents, every other step re-runs
 //! through the same policy gate and sandbox, and a missing
 //! or foreign checkpoint is an error before anything
-//! executes (see `checkpoint.rs`).
+//! executes (see `checkpoint.rs`). The built-in tools are
+//! `read_file`, `hash_file` (streaming SHA-256 of a workspace
+//! file, implemented from scratch in `sha256.rs` on std only,
+//! so a large or binary file can be fingerprinted without
+//! loading it into memory or into a step's output), `write_file`,
+//! `list_dir`, `search_text`, and `run_command`.
 
 pub mod budget;
 pub mod checkpoint;
@@ -67,6 +72,7 @@ pub mod report;
 pub mod retry;
 pub mod runtime;
 pub mod sandbox;
+pub mod sha256;
 pub mod tools;
 pub mod trace;
 pub mod validate;
@@ -78,5 +84,6 @@ pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency}
 pub use output::{cap_output, effective_cap, OutputInfo};
 pub use policy::{Permission, Policy};
 pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
+pub use sha256::{sha256, sha256_hex, Sha256};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};
 pub use validate::{validate_plan, validate_plan_text, IssueKind, Severity, ValidationIssue, ValidationReport};
