@@ -1,3 +1,4 @@
+use crate::condition::Condition;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -55,7 +56,13 @@ fn is_zero_u64(value: &u64) -> bool {
 /// detail. A step a resumed checkpoint already recorded
 /// `ok` carries status `skipped_checkpoint` and skip reason
 /// `checkpoint`, latency 0: it did not run in this run, and
-/// its stored output (never in the trace) fed dependents. All of these fields are omitted when absent, so
+/// its stored output (never in the trace) fed dependents. A
+/// conditional step carries its `when` condition as authored,
+/// so a scorer can tell a fallback that ran because its
+/// primary failed from an ordinary dependent, and a step
+/// whose condition did not hold carries status
+/// `skipped_condition` and skip reason `condition_false`.
+/// All of these fields are omitted when absent, so
 /// traces of plans without dependencies, references, retries,
 /// or a budget keep their earlier shape exactly, and a step
 /// that produced no output omits the output fields.
@@ -72,6 +79,10 @@ pub struct TraceRecord {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// The step's `when` condition as authored, present only
+    /// on conditional steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resolved_from: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -86,7 +97,8 @@ pub struct TraceRecord {
     pub output_cap_bytes: Option<usize>,
     /// Why a step was skipped without running, when the reason
     /// has a name: `budget_exhausted` on a `skipped_budget`
-    /// step, `checkpoint` on a `skipped_checkpoint` step.
+    /// step, `checkpoint` on a `skipped_checkpoint` step,
+    /// `condition_false` on a `skipped_condition` step.
     /// Dependency skips name their dependency in `detail`
     /// and omit this field, as before.
     #[serde(skip_serializing_if = "Option::is_none")]

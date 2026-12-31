@@ -1,3 +1,4 @@
+use crate::condition::Condition;
 use crate::refs::{collect_references, contains_reference};
 use serde::Deserialize;
 use serde_json::Value;
@@ -40,7 +41,10 @@ pub struct ToolCall {
     pub id: Option<String>,
     /// Optional list of step ids that must complete with status `ok`
     /// before this step runs. If any dependency ends denied, failed,
-    /// timed out, unknown, or itself skipped, this step is not run;
+    /// timed out, unknown, or itself skipped, this step is not run —
+    /// with one deliberate exception: a step carrying a `when`
+    /// condition on that dependency is decided by the condition
+    /// instead (see `when` below);
     /// it is recorded with status `skipped_dependency` naming the
     /// dependency that did not complete ok, and the skip propagates
     /// to its own dependents. Steps whose dependencies are all `ok`
@@ -98,6 +102,23 @@ pub struct ToolCall {
     /// `output.rs`.
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
+    /// Optional condition on a direct dependency's settled
+    /// outcome: `{"step": "<id>", "outcome": "not_ok"}`,
+    /// `{"step": "<id>", "output_contains": "<text>"}`, or
+    /// both fields (both must hold). The named step must be
+    /// listed in `depends_on`; an unknown, self, or
+    /// non-dependency condition step is a plan error at load,
+    /// exactly as for an output reference, as is a condition
+    /// declaring neither test or an empty `output_contains`.
+    /// When the condition holds, this step runs once its
+    /// other dependencies complete ok — the condition
+    /// licenses its named dependency, and only that one, to
+    /// have ended non-ok, which is what makes a fallback
+    /// step expressible. When it does not hold, the step is
+    /// recorded `skipped_condition` with skip reason
+    /// `condition_false` and never runs. See `condition.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Condition>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or
@@ -149,6 +170,10 @@ pub enum PlanError {
     SelfOutputRef(usize, String),
     ForwardOutputRef(usize, String),
     OutputRefWithoutDependency(usize, String),
+    InvalidCondition(usize, String),
+    UnknownConditionStep(usize, String),
+    SelfConditionStep(usize, String),
+    ConditionWithoutDependency(usize, String),
 }
 
 impl fmt::Display for PlanError {
@@ -211,6 +236,24 @@ impl fmt::Display for PlanError {
                 f,
                 "step {i} references the output of step '{id}' but does not list \
                  '{id}' in depends_on; add it so '{id}' completes ok first"
+            ),
+            PlanError::InvalidCondition(i, m) => {
+                write!(f, "step {i} has a malformed when condition: {m}")
+            }
+            PlanError::UnknownConditionStep(i, id) => write!(
+                f,
+                "step {i} conditions on unknown step id '{id}'; \
+                 no step carries that id"
+            ),
+            PlanError::SelfConditionStep(i, id) => write!(
+                f,
+                "step {i} conditions on its own outcome ('{id}'); a step can only \
+                 condition on a step it depends on"
+            ),
+            PlanError::ConditionWithoutDependency(i, id) => write!(
+                f,
+                "step {i} conditions on step '{id}' but does not list \
+                 '{id}' in depends_on; add it so '{id}' settles first"
             ),
         }
     }
@@ -286,6 +329,65 @@ impl Plan {
                 }
             }
         }
+        // Conditions: a step may only condition on a step it
+        // directly depends on, for the same reason a reference
+        // requires the edge — the named step must have settled
+        // before this step is decided, and the trace should
+        // name the step whose outcome decided it. Unlike a
+        // reference, the condition step need not appear earlier
+        // in the file: a bare depends_on may point at a later
+        // step, and the condition is an annotation on that
+        // edge, evaluated whenever the edge settles.
+        for (i, step) in self.steps.iter().enumerate() {
+            if let Some(condition) = &step.when {
+                if condition.step.trim().is_empty() {
+                    return Err(PlanError::InvalidCondition(
+                        i,
+                        "when.step is empty; name the dependency whose outcome decides"
+                            .to_string(),
+                    ));
+                }
+                if condition.outcome.is_none() && condition.output_contains.is_none() {
+                    return Err(PlanError::InvalidCondition(
+                        i,
+                        "when declares neither outcome nor output_contains; \
+                         a condition that tests nothing always passes"
+                            .to_string(),
+                    ));
+                }
+                if let Some(needle) = &condition.output_contains {
+                    if needle.is_empty() {
+                        return Err(PlanError::InvalidCondition(
+                            i,
+                            "when.output_contains is empty; an empty substring \
+                             matches every output"
+                                .to_string(),
+                        ));
+                    }
+                }
+                match id_index.get(condition.step.as_str()) {
+                    None => {
+                        return Err(PlanError::UnknownConditionStep(
+                            i,
+                            condition.step.clone(),
+                        ))
+                    }
+                    Some(&target) if target == i => {
+                        return Err(PlanError::SelfConditionStep(
+                            i,
+                            condition.step.clone(),
+                        ))
+                    }
+                    Some(_) if !step.depends_on.iter().any(|dep| dep == &condition.step) => {
+                        return Err(PlanError::ConditionWithoutDependency(
+                            i,
+                            condition.step.clone(),
+                        ))
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
         // Output references: a step may only consume the output of
         // a step it directly depends on, listed earlier in the
         // file. The direct edge is what guarantees the referenced
@@ -320,7 +422,7 @@ impl Plan {
         // One scheduling mode per plan. If any step declares
         // dependencies, the DAG decides order and a group name would
         // mean nothing; reject it instead of ignoring it.
-        if self.has_dependencies() {
+        if self.has_dependencies() || self.has_conditions() {
             for (i, step) in self.steps.iter().enumerate() {
                 if step.group.is_some() {
                     return Err(PlanError::MixedScheduling(i));
@@ -395,6 +497,17 @@ impl Plan {
     /// keeps the group/barrier scheduling exactly as before.
     pub fn has_dependencies(&self) -> bool {
         self.steps.iter().any(|s| !s.depends_on.is_empty())
+    }
+
+    /// True when any step declares a `when` condition. A
+    /// validated conditional plan always has dependencies too
+    /// (each condition requires a direct edge); the runtime
+    /// checks this as well so a plan built programmatically,
+    /// skipping validation, still goes through the dependency
+    /// scheduler and its condition decision instead of running
+    /// a conditional step unconditionally in a batch.
+    pub fn has_conditions(&self) -> bool {
+        self.steps.iter().any(|s| s.when.is_some())
     }
 
     /// True when any step's args contain an output reference. A

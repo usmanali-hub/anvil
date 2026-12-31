@@ -94,6 +94,16 @@
 //!    The hasher is portable std-only Rust with no SHA-NI or
 //!    SIMD, so the gap to sha256sum on a CPU with SHA
 //!    extensions is expected and reported, not hidden.
+//! 14. Conditional steps: a 1000-step dependency chain of
+//!    list_dir steps with no condition against the same
+//!    chain carrying `when` outcome ok and `when`
+//!    output_contains on the previous step (the condition
+//!    holds every time, so the difference is the decision
+//!    work), plus a fan-out of 999 dependents whose
+//!    conditions all fail against the same fan-out
+//!    unconditional (the saving is steps never dispatched,
+//!    counts asserted). Process CPU, interleaved, median
+//!    and range over repeats.
 
 use anvil::checkpoint::CheckpointOptions;
 use anvil::output::cap_output;
@@ -1322,6 +1332,137 @@ fn bench_checkpoint() {
     }
 }
 
+fn bench_conditional() {
+    let ws = std::env::temp_dir().join("anvil-bench-conditional-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+
+    // Overhead when the condition holds: a 1000-step list_dir
+    // chain (each step depends on the previous, so the
+    // coordinator decides every step) three ways — no
+    // condition, `when` outcome ok on the previous step, and
+    // `when` output_contains on the previous step's stored
+    // output, which serializes that output per decision.
+    // Process CPU, interleaved with rotating order, median
+    // and range over repeats; counts asserted every run.
+    let chain = |name: &str, when: Option<Value>| -> Plan {
+        let mut steps: Vec<Value> = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let mut step = json!({
+                "id": format!("s{i}"),
+                "tool": "list_dir",
+                "args": {"path": "."},
+            });
+            if i > 0 {
+                step["depends_on"] = json!([format!("s{}", i - 1)]);
+                if let Some(when) = &when {
+                    let mut when = when.clone();
+                    when["step"] = json!(format!("s{}", i - 1));
+                    step["when"] = when;
+                }
+            }
+            steps.push(step);
+        }
+        Plan::from_str(&json!({"name": name, "steps": steps}).to_string()).unwrap()
+    };
+    let chain_plans = [
+        chain("bench-conditional-chain-plain", None),
+        chain(
+            "bench-conditional-chain-outcome",
+            Some(json!({"outcome": "ok"})),
+        ),
+        chain(
+            "bench-conditional-chain-contains",
+            Some(json!({"output_contains": "entries"})),
+        ),
+    ];
+    let chain_labels = [
+        "1000-step chain, no condition (baseline)",
+        "1000-step chain, when outcome ok",
+        "1000-step chain, when output_contains",
+    ];
+    let repeats = 21;
+    let mut cpu: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for repeat in 0..repeats {
+        for slot in 0..3 {
+            let side = (repeat + slot) % 3;
+            let cpu_started = cpu_now_ms();
+            let summary = runtime.run(&chain_plans[side], None);
+            cpu[side].push(cpu_now_ms() - cpu_started);
+            assert_eq!(summary.steps_ok, 1000, "conditional chain bench step failed");
+            assert_eq!(summary.steps_condition_skipped, 0);
+        }
+    }
+    println!(
+        "\nconditional overhead, 1000-step list_dir chain, condition holds, median of {repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..3 {
+        let (median, lo, hi) = median_range(cpu[side].clone());
+        println!(
+            "{:<48} {:>8.3} ms CPU   range {:.3}-{:.3} ms CPU",
+            chain_labels[side], median, lo, hi
+        );
+    }
+
+    // The other direction: a fan-out whose conditions all
+    // fail. One root plus 999 dependents; unconditional, all
+    // 999 run on the pool; conditional on the root ending
+    // failed (it ends ok), all 999 resolve skipped_condition
+    // in the coordinator and only the root runs. The saving
+    // is work not done, stated as counts, not magic.
+    let fanout = |name: &str, conditional: bool| -> Plan {
+        let mut steps: Vec<Value> = Vec::with_capacity(1000);
+        steps.push(json!({"id": "root", "tool": "list_dir", "args": {"path": "."}}));
+        for i in 0..999 {
+            let mut step = json!({
+                "id": format!("d{i}"),
+                "tool": "list_dir",
+                "args": {"path": "."},
+                "depends_on": ["root"],
+            });
+            if conditional {
+                step["when"] = json!({"step": "root", "outcome": "failed"});
+            }
+            steps.push(step);
+        }
+        Plan::from_str(&json!({"name": name, "steps": steps}).to_string()).unwrap()
+    };
+    let fanout_plans = [
+        fanout("bench-conditional-fanout-plain", false),
+        fanout("bench-conditional-fanout-skipped", true),
+    ];
+    let fanout_labels = [
+        "root + 999 dependents, unconditional (baseline)",
+        "root + 999 dependents, when root failed (all skip)",
+    ];
+    let fanout_expect = [(1000usize, 0usize), (1usize, 999usize)];
+    let mut fanout_cpu: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+    for repeat in 0..repeats {
+        for slot in 0..2 {
+            let side = (repeat + slot) % 2;
+            let cpu_started = cpu_now_ms();
+            let summary = runtime.run(&fanout_plans[side], None);
+            fanout_cpu[side].push(cpu_now_ms() - cpu_started);
+            assert_eq!(
+                (summary.steps_ok, summary.steps_condition_skipped),
+                fanout_expect[side],
+                "conditional fanout bench counts wrong"
+            );
+        }
+    }
+    println!(
+        "\nconditional skip, root + 999 list_dir dependents, median of {repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..2 {
+        let (median, lo, hi) = median_range(fanout_cpu[side].clone());
+        println!(
+            "{:<52} {:>8.3} ms CPU   range {:.3}-{:.3} ms CPU   {} ok, {} condition-skipped",
+            fanout_labels[side], median, lo, hi, fanout_expect[side].0, fanout_expect[side].1
+        );
+    }
+}
+
 fn bench_hash() {
     let ws = std::env::temp_dir().join("anvil-bench-hash-ws");
     let _ = std::fs::remove_dir_all(&ws);
@@ -1473,6 +1614,9 @@ fn main() {
     }
     if want("checkpoint") {
         bench_checkpoint();
+    }
+    if want("conditional") {
+        bench_conditional();
     }
     if want("hash") {
         bench_hash();

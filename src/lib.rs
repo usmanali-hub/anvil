@@ -60,10 +60,22 @@
 //! file, implemented from scratch in `sha256.rs` on std only,
 //! so a large or binary file can be fingerprinted without
 //! loading it into memory or into a step's output), `write_file`,
-//! `list_dir`, `search_text`, and `run_command`.
+//! `list_dir`, `search_text`, and `run_command`. A step may
+//! also carry a `when` condition on a direct dependency's
+//! settled outcome (`{"step": "<id>", "outcome": "not_ok"}`,
+//! `{"step": "<id>", "output_contains": "<text>"}`, or both):
+//! condition true licenses that one dependency to have ended
+//! non-ok, so a fallback step can run when its primary
+//! failed or was denied, while every other dependency must
+//! still complete ok; condition false records the step
+//! `skipped_condition` with skip reason `condition_false`,
+//! and its dependents cascade as dependency skips unless
+//! their own `when` targets its skipped outcome (see
+//! `condition.rs`).
 
 pub mod budget;
 pub mod checkpoint;
+pub mod condition;
 pub mod output;
 pub mod plan;
 pub mod policy;
@@ -79,6 +91,7 @@ pub mod validate;
 
 pub use budget::{effective_budget, BudgetExhausted, BudgetState, RunBudget};
 pub use checkpoint::{load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord};
+pub use condition::{Condition, ConditionOutcome};
 pub use plan::{Plan, PlanError, ToolCall};
 pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
 pub use output::{cap_output, effective_cap, OutputInfo};
@@ -86,4 +99,7 @@ pub use policy::{Permission, Policy};
 pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
 pub use sha256::{sha256, sha256_hex, Sha256};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};
-pub use validate::{validate_plan, validate_plan_text, IssueKind, Severity, ValidationIssue, ValidationReport};
+pub use validate::{
+    validate_plan, validate_plan_text, ConditionalStep, IssueKind, Severity, ValidationIssue,
+    ValidationReport,
+};

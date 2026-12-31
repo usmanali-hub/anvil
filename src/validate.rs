@@ -37,6 +37,13 @@
 //!   exhaustion, and a finite `max_run_ms` warns that steps
 //!   dispatched after it elapses would be budget-skipped,
 //!   with how many a runtime outcome validation cannot time;
+//! - conditional steps (`when` on a direct dependency) are
+//!   listed with their conditions, and a step that both
+//!   conditions on a non-ok outcome and references that
+//!   step's output is warned about: references resolve only
+//!   from `ok` outputs, so that step would skip at dispatch
+//!   exactly when its condition passes. Whether a condition
+//!   holds is a runtime outcome validation cannot predict;
 //! - literal content already over the output cap: a
 //!   `write_file` step whose literal `content` is larger than
 //!   the effective `max_output_bytes`. The write itself is
@@ -69,6 +76,7 @@
 //! validation findings.
 
 use crate::budget::effective_budget;
+use crate::condition::{Condition, ConditionOutcome};
 use crate::output::effective_cap;
 use crate::plan::Plan;
 use crate::policy::{Permission, Policy};
@@ -160,6 +168,14 @@ pub enum IssueKind {
     /// budget-skipped. Refused steps are recorded
     /// `skipped_budget` with reason `budget_exhausted`.
     BudgetExhaustionLikely,
+    /// A conditional step references the output of its
+    /// condition step while conditioning on that step ending
+    /// non-ok (or on text its output contains, which a
+    /// failed command's kept output can satisfy):
+    /// references resolve only from `ok` outputs, so the
+    /// step would be skipped at dispatch exactly when its
+    /// condition passes.
+    ConditionReference,
     /// Part of the plan cannot be checked statically: a value
     /// substituted from an earlier step's output, an absolute
     /// path with no workspace to check against, or symlink
@@ -185,6 +201,7 @@ impl IssueKind {
             IssueKind::OutputTruncationLikely => "output_truncation_likely",
             IssueKind::BudgetClamped => "budget_clamped",
             IssueKind::BudgetExhaustionLikely => "budget_exhaustion_likely",
+            IssueKind::ConditionReference => "condition_reference",
             IssueKind::Unverifiable => "unverifiable",
         }
     }
@@ -204,6 +221,19 @@ pub struct ValidationIssue {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     pub message: String,
+}
+
+/// One conditional step in a validation report: where it
+/// sits and the condition it declares, as authored. Whether
+/// the condition holds is a runtime outcome; validation
+/// reports the structure, not a prediction.
+#[derive(Debug, Clone, Serialize)]
+pub struct ConditionalStep {
+    pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub tool: String,
+    pub condition: Condition,
 }
 
 /// The result of a dry run: the plan's shape, the predicted
@@ -254,11 +284,23 @@ pub struct ValidationReport {
     /// axis if every step becomes ready and succeeds first
     /// try: `step_count - budget_max_tool_calls` when the cap
     /// is finite and below the step count, else `0`. A
-    /// dependency skip can lower the budget-skip count (that
-    /// step was never dispatched), and spent retries or an
+    /// dependency or condition skip can lower the
+    /// budget-skip count (that step was never dispatched),
+    /// and spent retries or an
     /// elapsed `max_run_ms` can raise it; both are runtime
     /// outcomes, named in the warning.
     pub predicted_budget_skips: usize,
+    /// Steps declaring a `when` condition, and each such
+    /// step with its condition as authored, in step order.
+    /// The conditions' structure (known step, direct
+    /// dependency, a test declared) is checked structurally;
+    /// whether each holds depends on the named step's
+    /// runtime outcome, which validation does not predict.
+    /// Policy and sandbox predictions still apply to the
+    /// step as written, for the case where its condition
+    /// passes.
+    pub conditional_steps: usize,
+    pub conditions: Vec<ConditionalStep>,
     pub error_count: usize,
     pub warning_count: usize,
     pub issues: Vec<ValidationIssue>,
@@ -324,6 +366,24 @@ impl ValidationReport {
                 self.budget_max_tool_calls,
                 self.predicted_budget_skips
             );
+        }
+        // The conditional listing appears only when the plan
+        // has conditional steps, so reports on other plans
+        // render as before.
+        if self.conditional_steps > 0 {
+            let _ = writeln!(
+                out,
+                "conditional steps: {} (whether each condition holds is a \
+                 runtime outcome; structure checked, outcome not predicted)",
+                self.conditional_steps
+            );
+            for entry in &self.conditions {
+                let label = match &entry.id {
+                    Some(id) => format!("step {} ({}) {}", entry.step, id, entry.tool),
+                    None => format!("step {} {}", entry.step, entry.tool),
+                };
+                let _ = writeln!(out, "  {label} when {}", entry.condition.describe());
+            }
         }
         for (title, severity) in [("errors", Severity::Error), ("warnings", Severity::Warning)] {
             let _ = writeln!(out, "\n{title}:");
@@ -445,6 +505,8 @@ fn empty_report(policy: &Policy) -> ValidationReport {
         budget_max_run_ms: policy.max_run_ms,
         budget_max_tool_calls: policy.max_tool_calls,
         predicted_budget_skips: 0,
+        conditional_steps: 0,
+        conditions: Vec::new(),
         error_count: 0,
         warning_count: 0,
         issues: Vec::new(),
@@ -470,7 +532,7 @@ pub fn validate_plan(
     let mut report = empty_report(policy);
     report.plan_name = plan.name.clone();
     report.step_count = plan.steps.len();
-    report.scheduling = if plan.has_dependencies() {
+    report.scheduling = if plan.has_dependencies() || plan.has_conditions() {
         "dependency".to_string()
     } else if plan.steps.iter().any(|s| s.group.is_some()) {
         "parallel_groups".to_string()
@@ -722,6 +784,7 @@ pub fn validate_plan(
         }
     }
 
+    check_conditions(&mut report, &mut push, plan, &known_ids);
     check_budget(&mut report, &mut push, plan, policy);
 
     report.predicted_denials = denied_steps.len();
@@ -1173,6 +1236,80 @@ fn check_clamps(
     }
 }
 
+
+/// Conditional steps: list each `when` as authored, and warn
+/// on the one structural trap a condition can set for
+/// itself — referencing the condition step's output while
+/// conditioning on it ending non-ok. References resolve
+/// only from `ok` outputs, so such a step passes its
+/// condition and then skips at dispatch on the missing
+/// output, never running in the case it was written for.
+/// The same holds in weaker form for `output_contains`
+/// without an `ok` outcome: a failed command's kept output
+/// can contain the text, and the reference still cannot
+/// resolve from it. Whether a condition holds is not
+/// predicted here; the named step's outcome is runtime
+/// data, exactly like a substituted reference value.
+fn check_conditions(
+    report: &mut ValidationReport,
+    push: &mut impl FnMut(&mut ValidationReport, Severity, IssueKind, Option<usize>, String),
+    plan: &Plan,
+    known_ids: &[&str],
+) {
+    for (i, step) in plan.steps.iter().enumerate() {
+        let Some(condition) = &step.when else {
+            continue;
+        };
+        report.conditions.push(ConditionalStep {
+            step: i,
+            id: step.id.clone(),
+            tool: step.tool.clone(),
+            condition: condition.clone(),
+        });
+        let references_condition_step = collect_references(&step.args, known_ids)
+            .map(|refs| refs.iter().any(|r| r.step_id == condition.step))
+            .unwrap_or(false);
+        if !references_condition_step {
+            continue;
+        }
+        match condition.outcome {
+            Some(outcome) if outcome != ConditionOutcome::Ok => push(
+                report,
+                Severity::Warning,
+                IssueKind::ConditionReference,
+                Some(i),
+                format!(
+                    "args reference the output of step '{}', but the when \
+                     condition passes only when '{}' ends {}; references \
+                     resolve only from ok outputs, so this step would be \
+                     skipped_dependency at dispatch exactly when its \
+                     condition passes",
+                    condition.step,
+                    condition.step,
+                    outcome.as_str()
+                ),
+            ),
+            None if condition.output_contains.is_some() => push(
+                report,
+                Severity::Warning,
+                IssueKind::ConditionReference,
+                Some(i),
+                format!(
+                    "args reference the output of step '{}', but the when \
+                     condition can pass on output '{}' produced while \
+                     ending non-ok (a failed command's kept output); \
+                     references resolve only from ok outputs, so this \
+                     step would be skipped_dependency at dispatch in \
+                     that case",
+                    condition.step, condition.step
+                ),
+            ),
+            _ => {}
+        }
+    }
+    report.conditional_steps = report.conditions.len();
+}
+
 /// The plan's run budget against the policy ceilings, and
 /// whether the effective budget would refuse steps. Clamps
 /// and predicted exhaustion are warnings, not errors,
@@ -1313,7 +1450,7 @@ fn parallel_shape(plan: &Plan) -> (usize, usize) {
     if plan.steps.is_empty() {
         return (0, 0);
     }
-    if !plan.has_dependencies() {
+    if !plan.has_dependencies() && !plan.has_conditions() {
         let batches = plan.execution_batches();
         let width = batches.iter().map(|b| b.len()).max().unwrap_or(0);
         return (width, batches.len());

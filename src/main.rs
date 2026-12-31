@@ -365,10 +365,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
         );
     }
     // The skipped, budget-skipped, checkpoint-skipped,
-    // retried, and truncated counts appear only when a plan
-    // actually skipped, budget-skipped, checkpoint-skipped,
-    // retried, or truncated steps, so output for other plans
-    // is unchanged.
+    // condition-skipped, retried, and truncated counts
+    // appear only when a plan actually skipped,
+    // budget-skipped, checkpoint-skipped,
+    // condition-skipped, retried, or truncated steps, so
+    // output for other plans is unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
     } else {
@@ -384,6 +385,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         String::new()
     };
+    let condition_skipped = if summary.steps_condition_skipped > 0 {
+        format!(", {} condition-skipped", summary.steps_condition_skipped)
+    } else {
+        String::new()
+    };
     let retried = if summary.steps_retried > 0 {
         format!(", {} retried", summary.steps_retried)
     } else {
@@ -395,7 +401,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         String::new()
     };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -405,6 +411,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         skipped,
         budget_skipped,
         checkpoint_skipped,
+        condition_skipped,
         retried,
         truncated,
         summary.total_latency_ms

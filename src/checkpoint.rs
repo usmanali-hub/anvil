@@ -80,7 +80,7 @@ use std::path::{Path, PathBuf};
 
 /// Statuses a checkpoint record may carry: every status the
 /// runtime records. Anything else is a corrupt record.
-const KNOWN_STATUSES: [&str; 8] = [
+const KNOWN_STATUSES: [&str; 9] = [
     "ok",
     "denied",
     "failed",
@@ -89,6 +89,7 @@ const KNOWN_STATUSES: [&str; 8] = [
     "skipped_dependency",
     "skipped_budget",
     "skipped_checkpoint",
+    "skipped_condition",
 ];
 
 /// One completed step, as recorded in the checkpoint file.

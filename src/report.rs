@@ -15,7 +15,11 @@
 //! per run and diffed in comparisons), and checkpoint skips
 //! (steps a resumed checkpoint already recorded `ok`, status
 //! `skipped_checkpoint` with skip reason `checkpoint`,
-//! counted the same way, never folded into ok). Malformed lines are
+//! counted the same way, never folded into ok), and
+//! condition skips (steps whose `when` condition did not
+//! hold, status `skipped_condition` with skip reason
+//! `condition_false`, counted the same way, never folded
+//! into dependency skips or failures). Malformed lines are
 //! counted and named, never silently dropped. The same report
 //! renders as JSON (`anvil report --json`) for a caller gating on
 //! it, and two reports compare (`anvil report <new> --compare
@@ -71,6 +75,10 @@ pub struct TraceLine {
     pub latency_ms: f64,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// The step's `when` condition as authored, present only
+    /// on conditional steps. Absent on older traces.
+    #[serde(default)]
+    pub condition: Option<Value>,
     #[serde(default)]
     pub resolved_from: Vec<String>,
     #[serde(default)]
@@ -88,7 +96,9 @@ pub struct TraceLine {
     #[serde(default)]
     pub output_cap_bytes: Option<usize>,
     /// `budget_exhausted` on a `skipped_budget` step,
-    /// `checkpoint` on a `skipped_checkpoint` step. Absent
+    /// `checkpoint` on a `skipped_checkpoint` step,
+    /// `condition_false` on a `skipped_condition` step.
+    /// Absent
     /// on older traces and on every other step; both skips
     /// are also recognised by status alone, so a trace
     /// written before this field still aggregates.
@@ -123,6 +133,10 @@ pub struct ToolLatency {
     /// `checkpoint`): steps a resumed checkpoint already
     /// recorded `ok`, not executed in this run.
     pub checkpoint_skipped: usize,
+    /// Condition skips (`skipped_condition`, reason
+    /// `condition_false`): steps whose `when` condition on
+    /// a dependency's outcome did not hold.
+    pub condition_skipped: usize,
     pub unknown_tool: usize,
     pub other: usize,
     pub total_ms: f64,
@@ -196,6 +210,11 @@ pub struct Report {
     /// trace order: what a resumed checkpoint had already
     /// completed, with the reuse named in each detail.
     pub checkpoint_skipped: Vec<TraceLine>,
+    /// Condition-skipped steps (`skipped_condition`), in
+    /// trace order: what a false `when` condition kept from
+    /// running, with the condition step and its actual
+    /// status in each detail.
+    pub condition_skipped: Vec<TraceLine>,
     pub fed_by: Vec<TraceLine>,
     /// Steps that took more than one attempt, in trace order.
     pub retried: Vec<TraceLine>,
@@ -245,6 +264,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut skipped = Vec::new();
     let mut budget_skipped = Vec::new();
     let mut checkpoint_skipped = Vec::new();
+    let mut condition_skipped = Vec::new();
     let mut fed_by = Vec::new();
     let mut retried = Vec::new();
     let mut truncated = Vec::new();
@@ -272,6 +292,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "skipped_dependency" => tool.skipped += 1,
             "skipped_budget" => tool.budget_skipped += 1,
             "skipped_checkpoint" => tool.checkpoint_skipped += 1,
+            "skipped_condition" => tool.condition_skipped += 1,
             "unknown_tool" => tool.unknown_tool += 1,
             _ => tool.other += 1,
         }
@@ -304,6 +325,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "skipped_dependency" => skipped.push(rec.clone()),
             "skipped_budget" => budget_skipped.push(rec.clone()),
             "skipped_checkpoint" => checkpoint_skipped.push(rec.clone()),
+            "skipped_condition" => condition_skipped.push(rec.clone()),
             _ => {}
         }
     }
@@ -345,6 +367,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         skipped,
         budget_skipped,
         checkpoint_skipped,
+        condition_skipped,
         fed_by,
         retried,
         total_retries,
@@ -403,6 +426,13 @@ pub fn render(report: &Report, source: &str) -> String {
             out,
             "checkpoint skips: {} step(s) skipped_checkpoint (checkpoint)",
             report.checkpoint_skipped.len()
+        );
+    }
+    if !report.condition_skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "condition skips: {} step(s) skipped_condition (condition_false)",
+            report.condition_skipped.len()
         );
     }
     if !report.truncated.is_empty() {
@@ -593,6 +623,21 @@ pub fn render(report: &Report, source: &str) -> String {
             );
         }
     }
+    // Only conditional runs have condition-skipped steps; the
+    // section appears only then, so reports on older traces
+    // render exactly as before.
+    if !report.condition_skipped.is_empty() {
+        let _ = writeln!(out, "\ncondition-skipped steps (when condition false):");
+        for rec in &report.condition_skipped {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {}",
+                rec.step,
+                rec.tool,
+                rec.detail.as_deref().unwrap_or("(no reason recorded)")
+            );
+        }
+    }
     // Only dependency-scheduled runs have skipped steps; the section
     // appears only then, so reports on older traces render exactly
     // as before.
@@ -621,6 +666,7 @@ fn tool_json(agg: &ToolLatency, total_ms: f64) -> Value {
         "skipped": agg.skipped,
         "budget_skipped": agg.budget_skipped,
         "checkpoint_skipped": agg.checkpoint_skipped,
+        "condition_skipped": agg.condition_skipped,
         "unknown_tool": agg.unknown_tool,
         "other": agg.other,
         "ok_rate": agg.ok_rate(),
@@ -674,6 +720,7 @@ fn report_json(report: &Report) -> Value {
         "retried_steps": report.retried.len(),
         "budget_skipped_steps": report.budget_skipped.len(),
         "checkpoint_skipped_steps": report.checkpoint_skipped.len(),
+        "condition_skipped_steps": report.condition_skipped.len(),
         "truncated_steps": report.truncated.len(),
         "total_output_original_bytes": report.total_output_original_bytes,
         "total_output_stored_bytes": report.total_output_stored_bytes,
@@ -719,6 +766,7 @@ pub struct ToolDelta {
     pub skipped_delta: i64,
     pub budget_skipped_delta: i64,
     pub checkpoint_skipped_delta: i64,
+    pub condition_skipped_delta: i64,
     pub retries_delta: i64,
     pub truncated_steps_delta: i64,
     pub total_ms_delta: f64,
@@ -819,6 +867,7 @@ pub fn compare(old: &Report, new: &Report) -> Comparison {
                 skipped_delta: count_delta(o.skipped, n.skipped),
                 budget_skipped_delta: count_delta(o.budget_skipped, n.budget_skipped),
                 checkpoint_skipped_delta: count_delta(o.checkpoint_skipped, n.checkpoint_skipped),
+                condition_skipped_delta: count_delta(o.condition_skipped, n.condition_skipped),
                 retries_delta: count_delta(o.retries, n.retries),
                 truncated_steps_delta: count_delta(o.truncated_steps, n.truncated_steps),
                 total_ms_delta: n.total_ms - o.total_ms,
@@ -908,6 +957,18 @@ pub fn render_comparison(cmp: &Comparison, old_source: &str, new_source: &str) -
             signed_i(count_delta(
                 cmp.old.checkpoint_skipped.len(),
                 cmp.new.checkpoint_skipped.len()
+            ))
+        );
+    }
+    if !cmp.old.condition_skipped.is_empty() || !cmp.new.condition_skipped.is_empty() {
+        let _ = writeln!(
+            out,
+            "condition skips: {} -> {} ({})",
+            cmp.old.condition_skipped.len(),
+            cmp.new.condition_skipped.len(),
+            signed_i(count_delta(
+                cmp.old.condition_skipped.len(),
+                cmp.new.condition_skipped.len()
             ))
         );
     }
@@ -1018,6 +1079,7 @@ pub fn render_comparison_json(cmp: &Comparison, old_source: &str, new_source: &s
                 "skipped_delta": d.skipped_delta,
                 "budget_skipped_delta": d.budget_skipped_delta,
                 "checkpoint_skipped_delta": d.checkpoint_skipped_delta,
+                "condition_skipped_delta": d.condition_skipped_delta,
                 "retries_delta": d.retries_delta,
                 "truncated_steps_delta": d.truncated_steps_delta,
                 "total_ms_delta": d.total_ms_delta,

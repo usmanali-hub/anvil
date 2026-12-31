@@ -1,4 +1,5 @@
 use crate::budget::{effective_budget, BudgetExhausted, BudgetState};
+use crate::condition::Condition;
 use crate::checkpoint::{
     load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord, CheckpointWriter,
 };
@@ -44,6 +45,16 @@ pub enum StepStatus {
     /// consumed no budget, and is counted separately from
     /// `ok`. See `checkpoint.rs`.
     SkippedCheckpoint,
+    /// The step was not run because its `when` condition on
+    /// a direct dependency's settled outcome did not hold.
+    /// The outcome carries skip reason `condition_false`
+    /// and a detail naming the condition step and its
+    /// actual status. Dependents cascade as for any non-ok
+    /// step — `skipped_dependency` — unless their own
+    /// `when` targets this step's skipped outcome, in which
+    /// case they are decided by that condition. See
+    /// `condition.rs`.
+    SkippedCondition,
 }
 
 impl StepStatus {
@@ -57,6 +68,7 @@ impl StepStatus {
             StepStatus::SkippedDependency => "skipped_dependency",
             StepStatus::SkippedBudget => "skipped_budget",
             StepStatus::SkippedCheckpoint => "skipped_checkpoint",
+            StepStatus::SkippedCondition => "skipped_condition",
         }
     }
 }
@@ -71,6 +83,10 @@ pub struct StepOutcome {
     pub latency_ms: f64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// The step's `when` condition as authored, present only
+    /// on conditional steps, in the outcome and the trace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
     /// Ids of earlier steps whose outputs were substituted into
     /// this step's args at dispatch, deduplicated in first-use
     /// order. Empty when the step ran on literal args, and when
@@ -120,7 +136,8 @@ pub struct StepOutcome {
     /// Why a step was skipped without running, when the
     /// reason has a name: `budget_exhausted` on a
     /// `skipped_budget` step, `checkpoint` on a
-    /// `skipped_checkpoint` step, in the outcome and the
+    /// `skipped_checkpoint` step, `condition_false` on a
+    /// `skipped_condition` step, in the outcome and the
     /// trace. Dependency skips omit it and name their
     /// dependency in `detail`, as before.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -178,6 +195,11 @@ pub struct RunSummary {
     /// run in this run, and a caller must be able to tell a
     /// resumed plan from a freshly executed one.
     pub steps_checkpoint_skipped: usize,
+    /// Steps not executed because their `when` condition
+    /// did not hold. Their own count, never folded into
+    /// failed or into dependency skips: a fallback that
+    /// correctly did not run is not a failure.
+    pub steps_condition_skipped: usize,
     /// The first checkpoint write failure, if any. The run
     /// itself completed, but its checkpoint may be missing
     /// records, so a later resume could re-run steps this
@@ -187,6 +209,17 @@ pub struct RunSummary {
     pub checkpoint_error: Option<String>,
     pub total_latency_ms: f64,
     pub outcomes: Vec<StepOutcome>,
+}
+
+/// The coordinator's decision for one step against the
+/// outcomes settled so far: keep waiting for an unsettled
+/// dependency, dispatch to a worker, or resolve locally
+/// without running (a skip, or a malformed condition in an
+/// unvalidated plan).
+enum Decision {
+    Wait,
+    Dispatch,
+    Resolve(StepOutcome),
 }
 
 /// Checkpoint state for one run: the writer appending a
@@ -346,6 +379,20 @@ impl Runtime {
     /// The outcome and trace record the original and stored
     /// sizes and whether the output was cut.
     ///
+    /// A step may carry a `when` condition on a direct
+    /// dependency's settled outcome (see `condition.rs`):
+    /// condition false records it `skipped_condition` with
+    /// skip reason `condition_false` without running or
+    /// consuming budget; condition true licenses that one
+    /// dependency to have ended non-ok — a fallback after a
+    /// failed or denied primary — while every other
+    /// dependency must still complete ok, and the policy
+    /// gate, sandbox, and budget apply at dispatch exactly
+    /// as for an unconditional step. Dependents of a
+    /// condition-skipped step cascade as
+    /// `skipped_dependency` unless their own `when` targets
+    /// its skipped outcome.
+    ///
     /// The run budget (policy `max_run_ms` / `max_tool_calls`,
     /// tightened by any smaller plan declaration, never
     /// widened; see `budget.rs`) is checked at dispatch: a
@@ -460,7 +507,7 @@ impl Runtime {
             }
         }
 
-        if plan.has_dependencies() || plan.has_references() {
+        if plan.has_dependencies() || plan.has_references() || plan.has_conditions() {
             self.run_dag(
                 &run_id,
                 plan,
@@ -495,6 +542,7 @@ impl Runtime {
         let steps_skipped = count(StepStatus::SkippedDependency);
         let steps_budget_skipped = count(StepStatus::SkippedBudget);
         let steps_checkpoint_skipped = count(StepStatus::SkippedCheckpoint);
+        let steps_condition_skipped = count(StepStatus::SkippedCondition);
         // Unknown-tool steps count as failed, as before; skipped
         // steps (dependency and budget alike) are their own
         // counts, never folded into failed.
@@ -504,7 +552,8 @@ impl Runtime {
             - steps_timeout
             - steps_skipped
             - steps_budget_skipped
-            - steps_checkpoint_skipped;
+            - steps_checkpoint_skipped
+            - steps_condition_skipped;
         let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
         let steps_truncated = outcomes
             .iter()
@@ -526,6 +575,7 @@ impl Runtime {
             steps_retried,
             steps_truncated,
             steps_checkpoint_skipped,
+            steps_condition_skipped,
             checkpoint_error: checkpoint.error,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
@@ -612,28 +662,47 @@ impl Runtime {
     /// Dependency scheduling. A coordinator thread (this one) owns
     /// the graph state; `min(policy.max_workers, steps)` worker
     /// threads pull ready steps from a shared queue and report
-    /// outcomes over a channel. The coordinator dispatches a step
-    /// only when all its dependencies completed ok, in step-index
-    /// order among the steps that become ready together, and
-    /// resolves dependents of a non-ok step as
-    /// `skipped_dependency` without dispatching them. Dispatch is
-    /// also where output references are substituted: the
-    /// coordinator holds every completed `ok` output by step id
-    /// and hands workers concrete args, so a worker never sees a
-    /// reference. A step whose references cannot be resolved (a
-    /// path missing from an `ok` output) is resolved locally as
-    /// `failed` with latency 0 and never dispatched; its
-    /// dependents then skip through the ordinary cascade.
-    /// Dispatch is also where the run budget is reserved: a
-    /// ready step the budget refuses is resolved locally as
+    /// outcomes over a channel. The coordinator decides each
+    /// step when one of its dependencies settles (and once up
+    /// front, for roots and checkpoint-fed steps): dispatch it
+    /// when every dependency completed ok, in step-index order
+    /// among the steps that become ready together; resolve it
+    /// locally as `skipped_dependency` when a dependency ended
+    /// non-ok; or keep waiting while a dependency is still
+    /// unsettled. A conditional step (`when`, see
+    /// `condition.rs`) is decided against its named
+    /// dependency's settled outcome: condition false resolves
+    /// it as `skipped_condition` at once, whatever its other
+    /// dependencies later do; condition true licenses that one
+    /// dependency to have ended non-ok (the fallback case),
+    /// while every other dependency must still complete ok
+    /// or the step skips naming that dependency. Dependents
+    /// of a condition-skipped step cascade as
+    /// `skipped_dependency` unless their own `when` targets
+    /// that step's skipped outcome. Dispatch is also where
+    /// output references are substituted: the coordinator
+    /// holds every completed `ok` output by step id and hands
+    /// workers concrete args, so a worker never sees a
+    /// reference. A step whose references cannot be resolved
+    /// (a path missing from an `ok` output, or a reference to
+    /// a step that ended non-ok under a passing condition) is
+    /// resolved locally and never dispatched; its dependents
+    /// then skip through the ordinary cascade. Dispatch is
+    /// also where the run budget is reserved: a ready step
+    /// the budget refuses is resolved locally as
     /// `skipped_budget` with reason `budget_exhausted`, and
     /// its dependents cascade as budget skips too, because
     /// the budget never un-exhausts and no dependent of a
-    /// budget-skipped step can become runnable again. The sink
-    /// fires in completion order (skips fire when the skip is
-    /// decided); the trace file is flushed as the longest resolved
-    /// index-ordered prefix, so it stays ordered by step index and
-    /// still lands incrementally.
+    /// budget-skipped step can become runnable again — a
+    /// dependent whose `when` targets the budget-skipped
+    /// step is decided by its condition first, and if the
+    /// condition passes its own dispatch reservation is
+    /// refused the same way. A condition-false step consumes
+    /// no budget: it was never dispatched. The sink fires in
+    /// completion order (skips fire when the skip is
+    /// decided); the trace file is flushed as the longest
+    /// resolved index-ordered prefix, so it stays ordered by
+    /// step index and still lands incrementally.
     ///
     /// A step's `latency_ms` measures its execution once a worker
     /// picks it up, not its wait for dependencies or a free worker;
@@ -657,8 +726,14 @@ impl Runtime {
                 dependents[d].push(i);
             }
         }
-        // Dependencies still owed an ok before the step is ready.
-        let mut remaining: Vec<usize> = deps.iter().map(|d| d.len()).collect();
+        // Steps already claimed by a decision: dispatched to a
+        // worker, or resolved locally and queued for the
+        // coordinator to record. A claimed step is never
+        // decided twice, so a later ok dependency cannot
+        // revive a step an earlier failed dependency skipped,
+        // and a condition is evaluated exactly once, against
+        // the settled outcome it names.
+        let mut claimed = vec![false; n];
         let workers = self.policy.max_workers.min(n);
         // Queue items carry the step index, its args after
         // reference substitution, and the ids that fed it.
@@ -708,21 +783,23 @@ impl Runtime {
             // so outputs cannot be dropped early. That is the
             // memory cost of result passing, stated in the README.
             let mut outputs: HashMap<String, Value> = HashMap::new();
-            // Outcomes resolved by the coordinator itself (a step
-            // whose references could not be resolved), processed
-            // through the same path as worker outcomes so their
-            // dependents skip exactly as for a failed step.
+            // Outcomes resolved by the coordinator itself (skips,
+            // condition decisions, steps whose references could
+            // not be resolved), processed through the same path
+            // as worker outcomes so their dependents are decided
+            // exactly as for a worker outcome.
             let mut local: VecDeque<(usize, StepOutcome)> = VecDeque::new();
 
             // Steps the resumed checkpoint records ok are
             // resolved before anything dispatches: recorded
             // `skipped_checkpoint` in step-index order, their
             // stored outputs seeded for reference
-            // substitution, and their dependents' dependency
-            // counts decremented exactly as if they had just
-            // completed ok — because, in the earlier run,
-            // they did. They consume no budget and write no
-            // new checkpoint record.
+            // substitution. They consume no budget and write no
+            // new checkpoint record. For dependents and for
+            // conditions they count as the `ok` they completed
+            // as in the earlier run, stored output included;
+            // a checkpoint-ok step's own `when` is not
+            // re-evaluated, because it already ran.
             let mut resolved = 0usize;
             for i in 0..n {
                 if let Some(outcome) = checkpoint.resumed_outcome(i, &plan.steps[i]) {
@@ -733,18 +810,20 @@ impl Runtime {
                         s(&self.make_record(run_id, &plan.steps[i], &outcome));
                     }
                     slots[i] = Some(outcome);
+                    claimed[i] = true;
                     resolved += 1;
-                    for &d in &dependents[i] {
-                        remaining[d] -= 1;
-                    }
                 }
             }
 
-            // Roots first, in step-index order.
-            let roots: Vec<usize> = (0..n)
-                .filter(|&i| remaining[i] == 0 && slots[i].is_none())
-                .collect();
-            Self::dispatch_ready(&queue, plan, budget, &outputs, &roots, &mut local);
+            // Decide every step once up front, in step-index
+            // order: roots dispatch, steps fed only by
+            // checkpoint-ok dependencies dispatch or resolve by
+            // their condition, and the rest wait for a
+            // dependency to settle.
+            let all: Vec<usize> = (0..n).collect();
+            let ready =
+                Self::decide_candidates(plan, &deps, slots, &mut claimed, &mut local, &all);
+            Self::dispatch_ready(&queue, plan, budget, &outputs, &ready, &mut local);
 
             let mut next_trace = 0usize;
             while resolved < n {
@@ -755,8 +834,7 @@ impl Runtime {
                         Err(_) => break,
                     },
                 };
-                let status = outcome.status;
-                if status == StepStatus::Ok {
+                if outcome.status == StepStatus::Ok {
                     if let (Some(id), Some(result)) = (&plan.steps[i].id, &outcome.result) {
                         outputs.insert(id.clone(), result.clone());
                     }
@@ -768,94 +846,25 @@ impl Runtime {
                 slots[i] = Some(outcome);
                 resolved += 1;
 
-                if status == StepStatus::Ok {
-                    let mut ready: Vec<usize> = Vec::new();
-                    for &d in &dependents[i] {
-                        // A dependent already skipped through another
-                        // failed dependency stays skipped; this ok
-                        // does not revive it.
-                        if slots[d].is_some() {
-                            continue;
-                        }
-                        remaining[d] -= 1;
-                        if remaining[d] == 0 {
-                            ready.push(d);
-                        }
-                    }
-                    ready.sort_unstable();
-                    Self::dispatch_ready(&queue, plan, budget, &outputs, &ready, &mut local);
-                } else {
-                    // Skip cascade: every unresolved dependent of a
-                    // non-ok step is skipped, transitively, in
-                    // step-index order. A dependent can never have
-                    // been dispatched already: dispatch requires all
-                    // dependencies ok, and this one was not.
-                    let mut frontier: Vec<(usize, usize)> =
-                        dependents[i].iter().map(|&d| (d, i)).collect();
-                    while !frontier.is_empty() {
-                        frontier.sort_unstable();
-                        let mut next_frontier: Vec<(usize, usize)> = Vec::new();
-                        for (d, failed_dep) in frontier {
-                            if slots[d].is_some() {
-                                continue;
-                            }
-                            let dep_name = plan.steps[failed_dep]
-                                .id
-                                .clone()
-                                .unwrap_or_else(|| format!("step {failed_dep}"));
-                            let dep_status = slots[failed_dep]
-                                .as_ref()
-                                .map(|o| o.status.as_str())
-                                .unwrap_or("not ok");
-                            // A dependent of a budget-skipped
-                            // step is itself budget-skipped:
-                            // the budget never un-exhausts, so
-                            // it can never become runnable, and
-                            // the traced reason stays the root
-                            // cause. Any other non-ok dependency
-                            // skips it as before, naming the
-                            // dependency and its status.
-                            let (skip_status, detail) =
-                                if dep_status == StepStatus::SkippedBudget.as_str() {
-                                    (
-                                        StepStatus::SkippedBudget,
-                                        format!(
-                                            "budget_exhausted: dependency '{dep_name}' \
-                                             was skipped because the run budget was \
-                                             exhausted; step not run"
-                                        ),
-                                    )
-                                } else {
-                                    (
-                                        StepStatus::SkippedDependency,
-                                        format!(
-                                            "dependency '{dep_name}' ended with status \
-                                             {dep_status}; step not run"
-                                        ),
-                                    )
-                                };
-                            let outcome = Self::outcome(
-                                d,
-                                &plan.steps[d],
-                                skip_status,
-                                0.0,
-                                None,
-                                Some(detail),
-                                Vec::new(),
-                                args_hash(&plan.steps[d].args),
-                            );
-                            checkpoint.record(&outcome);
-                            if let Some(s) = sink.as_deref_mut() {
-                                s(&self.make_record(run_id, &plan.steps[d], &outcome));
-                            }
-                            slots[d] = Some(outcome);
-                            resolved += 1;
-                            next_frontier
-                                .extend(dependents[d].iter().map(|&e| (e, d)));
-                        }
-                        frontier = next_frontier;
-                    }
-                }
+                // This settlement may decide dependents: a step
+                // whose dependencies are now all ok dispatches,
+                // a conditional step whose named step just
+                // settled is evaluated, and a dependent of a
+                // non-ok step skips. Dependents are decided in
+                // step-index order (the lists are built that
+                // way), and locally resolved skips queue behind
+                // any already waiting, so propagation order is
+                // deterministic.
+                let candidates = dependents[i].clone();
+                let ready = Self::decide_candidates(
+                    plan,
+                    &deps,
+                    slots,
+                    &mut claimed,
+                    &mut local,
+                    &candidates,
+                );
+                Self::dispatch_ready(&queue, plan, budget, &outputs, &ready, &mut local);
 
                 // Flush the resolved index-ordered prefix to the
                 // trace file.
@@ -918,6 +927,237 @@ impl Runtime {
                 cvar.notify_all();
             }
         });
+    }
+
+    /// Decide each candidate step that is not yet claimed:
+    /// dispatch-ready steps are returned in candidate order
+    /// (callers pass step-index order), locally resolved
+    /// outcomes queue into `local`, and steps still waiting
+    /// on an unsettled dependency stay unclaimed for the
+    /// next settlement to decide.
+    fn decide_candidates(
+        plan: &Plan,
+        deps: &[Vec<usize>],
+        slots: &[Option<StepOutcome>],
+        claimed: &mut [bool],
+        local: &mut VecDeque<(usize, StepOutcome)>,
+        candidates: &[usize],
+    ) -> Vec<usize> {
+        let mut ready: Vec<usize> = Vec::new();
+        for &d in candidates {
+            if claimed[d] || slots[d].is_some() {
+                continue;
+            }
+            match Self::decide_step(plan, deps, slots, d) {
+                Decision::Wait => {}
+                Decision::Dispatch => {
+                    claimed[d] = true;
+                    ready.push(d);
+                }
+                Decision::Resolve(outcome) => {
+                    claimed[d] = true;
+                    local.push_back((d, outcome));
+                }
+            }
+        }
+        ready
+    }
+
+    /// One step's decision against the outcomes settled so
+    /// far. The rules, in order:
+    ///
+    /// - Conditional step: wait until its named dependency
+    ///   settles, then evaluate. False resolves
+    ///   `skipped_condition` immediately, ahead of any other
+    ///   dependency's outcome. True exempts the named
+    ///   dependency from the ok requirement — and only that
+    ///   one; the remaining dependencies follow the ordinary
+    ///   rule below.
+    /// - Ordinary rule for the dependencies that must
+    ///   complete ok: a settled non-ok dependency resolves
+    ///   the step as a skip naming the first such dependency
+    ///   in declared order (`skipped_budget` when that
+    ///   dependency was budget-skipped, so the traced reason
+    ///   stays the root cause; `skipped_dependency`
+    ///   otherwise, a condition-skipped dependency included).
+    ///   An unsettled dependency with no settled non-ok
+    ///   beside it means wait. All ok (checkpoint-ok counts)
+    ///   means dispatch.
+    ///
+    /// A malformed condition in a programmatically built
+    /// plan (the loader rejects these) resolves `failed`
+    /// without running, rather than hanging the scheduler
+    /// or running the step unconditionally.
+    fn decide_step(
+        plan: &Plan,
+        deps: &[Vec<usize>],
+        slots: &[Option<StepOutcome>],
+        d: usize,
+    ) -> Decision {
+        let call = &plan.steps[d];
+        let mut exempt: Option<usize> = None;
+        if let Some(condition) = &call.when {
+            let malformed = if condition.outcome.is_none()
+                && condition.output_contains.is_none()
+            {
+                Some(
+                    "when condition declares neither outcome nor output_contains; \
+                     step not run (plan was not validated)"
+                        .to_string(),
+                )
+            } else if condition.output_contains.as_deref() == Some("") {
+                Some(
+                    "when condition output_contains is empty; \
+                     step not run (plan was not validated)"
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            if let Some(detail) = malformed {
+                return Decision::Resolve(Self::outcome(
+                    d,
+                    call,
+                    StepStatus::Failed,
+                    0.0,
+                    None,
+                    Some(detail),
+                    Vec::new(),
+                    args_hash(&call.args),
+                ));
+            }
+            let target = deps[d]
+                .iter()
+                .copied()
+                .find(|&t| plan.steps[t].id.as_deref() == Some(condition.step.as_str()));
+            let Some(t) = target else {
+                return Decision::Resolve(Self::outcome(
+                    d,
+                    call,
+                    StepStatus::Failed,
+                    0.0,
+                    None,
+                    Some(format!(
+                        "condition step '{}' is not a direct dependency of this \
+                         step; step not run (plan was not validated)",
+                        condition.step
+                    )),
+                    Vec::new(),
+                    args_hash(&call.args),
+                ));
+            };
+            if t == d {
+                return Decision::Resolve(Self::outcome(
+                    d,
+                    call,
+                    StepStatus::Failed,
+                    0.0,
+                    None,
+                    Some(format!(
+                        "condition step '{}' is this step itself; step not run \
+                         (plan was not validated)",
+                        condition.step
+                    )),
+                    Vec::new(),
+                    args_hash(&call.args),
+                ));
+            }
+            let Some(target_outcome) = &slots[t] else {
+                return Decision::Wait;
+            };
+            if !condition.evaluate(
+                target_outcome.status.as_str(),
+                target_outcome.result.as_ref(),
+            ) {
+                return Decision::Resolve(Self::outcome(
+                    d,
+                    call,
+                    StepStatus::SkippedCondition,
+                    0.0,
+                    None,
+                    Some(
+                        condition.false_detail(
+                            target_outcome.status.as_str(),
+                            target_outcome.result.as_ref(),
+                        ),
+                    ),
+                    Vec::new(),
+                    args_hash(&call.args),
+                ));
+            }
+            exempt = Some(t);
+        }
+        let mut waiting = false;
+        for &dep in &deps[d] {
+            if Some(dep) == exempt {
+                continue;
+            }
+            match &slots[dep] {
+                None => waiting = true,
+                Some(outcome)
+                    if !matches!(
+                        outcome.status,
+                        StepStatus::Ok | StepStatus::SkippedCheckpoint
+                    ) =>
+                {
+                    return Decision::Resolve(Self::dependency_skip(plan, d, dep, outcome));
+                }
+                Some(_) => {}
+            }
+        }
+        if waiting {
+            Decision::Wait
+        } else {
+            Decision::Dispatch
+        }
+    }
+
+    /// The skip outcome for a step whose dependency `dep`
+    /// settled non-ok: `skipped_budget` when the dependency
+    /// was budget-skipped (the budget never un-exhausts, so
+    /// the step can never become runnable and the traced
+    /// reason stays the root cause), `skipped_dependency`
+    /// for every other non-ok status, naming the dependency
+    /// and its status.
+    fn dependency_skip(
+        plan: &Plan,
+        d: usize,
+        dep: usize,
+        dep_outcome: &StepOutcome,
+    ) -> StepOutcome {
+        let dep_name = plan.steps[dep]
+            .id
+            .clone()
+            .unwrap_or_else(|| format!("step {dep}"));
+        let dep_status = dep_outcome.status.as_str();
+        let (skip_status, detail) = if dep_outcome.status == StepStatus::SkippedBudget {
+            (
+                StepStatus::SkippedBudget,
+                format!(
+                    "budget_exhausted: dependency '{dep_name}' \
+                     was skipped because the run budget was \
+                     exhausted; step not run"
+                ),
+            )
+        } else {
+            (
+                StepStatus::SkippedDependency,
+                format!(
+                    "dependency '{dep_name}' ended with status \
+                     {dep_status}; step not run"
+                ),
+            )
+        };
+        Self::outcome(
+            d,
+            &plan.steps[d],
+            skip_status,
+            0.0,
+            None,
+            Some(detail),
+            Vec::new(),
+            args_hash(&plan.steps[d].args),
+        )
     }
 
     /// Substitute output references for each ready step, reserve
@@ -1084,6 +1324,7 @@ impl Runtime {
             status,
             latency_ms,
             depends_on: call.depends_on.clone(),
+            condition: call.when.clone(),
             resolved_from,
             // Filled in by `run_step_guarded` for steps that ran;
             // a step resolved without running (skipped, or its
@@ -1104,6 +1345,7 @@ impl Runtime {
             skip_reason: match status {
                 StepStatus::SkippedBudget => Some("budget_exhausted".to_string()),
                 StepStatus::SkippedCheckpoint => Some("checkpoint".to_string()),
+                StepStatus::SkippedCondition => Some("condition_false".to_string()),
                 _ => None,
             },
             result,
@@ -1148,6 +1390,7 @@ impl Runtime {
             status: outcome.status.as_str().to_string(),
             latency_ms: outcome.latency_ms,
             depends_on: call.depends_on.clone(),
+            condition: outcome.condition.clone(),
             resolved_from: outcome.resolved_from.clone(),
             // Every attempt is traced, but only a retried step
             // carries the list: a single attempt is the record
