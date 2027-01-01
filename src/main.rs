@@ -365,11 +365,12 @@ fn run_cmd(args: &[String]) -> ExitCode {
         );
     }
     // The skipped, budget-skipped, checkpoint-skipped,
-    // condition-skipped, retried, and truncated counts
-    // appear only when a plan actually skipped,
-    // budget-skipped, checkpoint-skipped,
-    // condition-skipped, retried, or truncated steps, so
-    // output for other plans is unchanged.
+    // condition-skipped, expectation-failed, retried, and
+    // truncated counts appear only when a plan actually
+    // skipped, budget-skipped, checkpoint-skipped,
+    // condition-skipped, expectation-failed, retried, or
+    // truncated steps, so output for other plans is
+    // unchanged.
     let skipped = if summary.steps_skipped > 0 {
         format!(", {} skipped", summary.steps_skipped)
     } else {
@@ -390,6 +391,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
     } else {
         String::new()
     };
+    let expectation_failed = if summary.steps_expectation_failed > 0 {
+        format!(", {} expectation-failed", summary.steps_expectation_failed)
+    } else {
+        String::new()
+    };
     let retried = if summary.steps_retried > 0 {
         format!(", {} retried", summary.steps_retried)
     } else {
@@ -401,7 +407,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         String::new()
     };
     println!(
-        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}{}{}, {:.2} ms total",
+        "\n{}: {} steps, {} ok, {} denied, {} failed, {} timeout{}{}{}{}{}{}{}, {:.2} ms total",
         summary.run_id,
         summary.steps_total,
         summary.steps_ok,
@@ -412,6 +418,7 @@ fn run_cmd(args: &[String]) -> ExitCode {
         budget_skipped,
         checkpoint_skipped,
         condition_skipped,
+        expectation_failed,
         retried,
         truncated,
         summary.total_latency_ms
@@ -428,7 +435,11 @@ fn run_cmd(args: &[String]) -> ExitCode {
     if let Some(error) = &summary.checkpoint_error {
         eprintln!("checkpoint write failed: {error}");
     }
+    // An expectation-failed step likewise: the tool ran,
+    // but the plan's declared assertion on its output did
+    // not hold, even when a fallback recovered the plan.
     if summary.steps_failed > 0
+        || summary.steps_expectation_failed > 0
         || summary.steps_timeout > 0
         || summary.steps_budget_skipped > 0
         || summary.checkpoint_error.is_some()

@@ -28,7 +28,14 @@
 //! decides and exits accordingly, and conditions on that.
 //!
 //! Outcome words: `ok`, `failed`, `denied`, `timeout`,
-//! `unknown_tool`, `skipped`, and `not_ok`. Two statuses need
+//! `unknown_tool`, `expectation_failed`, `skipped`, and
+//! `not_ok`. `expectation_failed` matches only
+//! `failed_expectation` (the tool succeeded but its output
+//! failed the step's `expect`, see `expect.rs`): `failed`
+//! alone does not match it, exactly as `failed` does not
+//! match a denial, so a fallback can tell a tool that broke
+//! from a tool that answered in the wrong shape. Two
+//! statuses need
 //! a stated reading:
 //!
 //! - `skipped_checkpoint` counts as `ok`, and only as `ok`:
@@ -39,7 +46,8 @@
 //!   (`skipped_dependency`, `skipped_budget`,
 //!   `skipped_condition`). `not_ok` matches everything that
 //!   is not `ok`/`skipped_checkpoint`: failed, denied,
-//!   timed out, unknown tool, and the three skips. `not_ok`
+//!   timed out, unknown tool, expectation-failed, and the
+//!   three skips. `not_ok`
 //!   is the fallback idiom: one condition covering "the
 //!   primary did not succeed, for any reason".
 //!
@@ -70,6 +78,11 @@ pub enum ConditionOutcome {
     Denied,
     Timeout,
     UnknownTool,
+    /// `failed_expectation` only: the tool succeeded but
+    /// its stored output failed the step's `expect`
+    /// expectation. Not `failed`, which is the tool itself
+    /// failing.
+    ExpectationFailed,
     /// `skipped_dependency`, `skipped_budget`, or
     /// `skipped_condition`. Not `skipped_checkpoint`, which
     /// counts as `ok`.
@@ -87,6 +100,7 @@ impl ConditionOutcome {
             ConditionOutcome::Denied => "denied",
             ConditionOutcome::Timeout => "timeout",
             ConditionOutcome::UnknownTool => "unknown_tool",
+            ConditionOutcome::ExpectationFailed => "expectation_failed",
             ConditionOutcome::Skipped => "skipped",
             ConditionOutcome::NotOk => "not_ok",
         }
@@ -101,6 +115,7 @@ impl ConditionOutcome {
             ConditionOutcome::Denied => status == "denied",
             ConditionOutcome::Timeout => status == "timeout",
             ConditionOutcome::UnknownTool => status == "unknown_tool",
+            ConditionOutcome::ExpectationFailed => status == "failed_expectation",
             ConditionOutcome::Skipped => matches!(
                 status,
                 "skipped_dependency" | "skipped_budget" | "skipped_condition"

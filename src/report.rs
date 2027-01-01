@@ -19,7 +19,12 @@
 //! condition skips (steps whose `when` condition did not
 //! hold, status `skipped_condition` with skip reason
 //! `condition_false`, counted the same way, never folded
-//! into dependency skips or failures). Malformed lines are
+//! into dependency skips or failures), and expectation
+//! failures (steps whose tool succeeded but whose stored
+//! output failed the step's `expect`, status
+//! `failed_expectation`, counted the same way, never
+//! folded into failures: the tool did not fail, its answer
+//! was the wrong shape). Malformed lines are
 //! counted and named, never silently dropped. The same report
 //! renders as JSON (`anvil report --json`) for a caller gating on
 //! it, and two reports compare (`anvil report <new> --compare
@@ -79,6 +84,14 @@ pub struct TraceLine {
     /// on conditional steps. Absent on older traces.
     #[serde(default)]
     pub condition: Option<Value>,
+    /// The step's `expect` expectation as authored, present
+    /// only on steps declaring one. Absent on older traces.
+    #[serde(default)]
+    pub expectation: Option<Value>,
+    /// Why the stored output failed the expectation, present
+    /// only on a `failed_expectation` step.
+    #[serde(default)]
+    pub expectation_failure: Option<String>,
     #[serde(default)]
     pub resolved_from: Vec<String>,
     #[serde(default)]
@@ -137,6 +150,10 @@ pub struct ToolLatency {
     /// `condition_false`): steps whose `when` condition on
     /// a dependency's outcome did not hold.
     pub condition_skipped: usize,
+    /// Expectation failures (`failed_expectation`): steps
+    /// whose tool succeeded but whose stored output failed
+    /// the step's `expect` expectation.
+    pub expectation_failed: usize,
     pub unknown_tool: usize,
     pub other: usize,
     pub total_ms: f64,
@@ -215,6 +232,10 @@ pub struct Report {
     /// running, with the condition step and its actual
     /// status in each detail.
     pub condition_skipped: Vec<TraceLine>,
+    /// Expectation-failed steps (`failed_expectation`), in
+    /// trace order: tools that succeeded with output of the
+    /// wrong shape, with the failed checks in each detail.
+    pub expectation_failed: Vec<TraceLine>,
     pub fed_by: Vec<TraceLine>,
     /// Steps that took more than one attempt, in trace order.
     pub retried: Vec<TraceLine>,
@@ -265,6 +286,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
     let mut budget_skipped = Vec::new();
     let mut checkpoint_skipped = Vec::new();
     let mut condition_skipped = Vec::new();
+    let mut expectation_failed = Vec::new();
     let mut fed_by = Vec::new();
     let mut retried = Vec::new();
     let mut truncated = Vec::new();
@@ -293,6 +315,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "skipped_budget" => tool.budget_skipped += 1,
             "skipped_checkpoint" => tool.checkpoint_skipped += 1,
             "skipped_condition" => tool.condition_skipped += 1,
+            "failed_expectation" => tool.expectation_failed += 1,
             "unknown_tool" => tool.unknown_tool += 1,
             _ => tool.other += 1,
         }
@@ -326,6 +349,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
             "skipped_budget" => budget_skipped.push(rec.clone()),
             "skipped_checkpoint" => checkpoint_skipped.push(rec.clone()),
             "skipped_condition" => condition_skipped.push(rec.clone()),
+            "failed_expectation" => expectation_failed.push(rec.clone()),
             _ => {}
         }
     }
@@ -368,6 +392,7 @@ pub fn summarize(text: &str, slowest_n: usize) -> Report {
         budget_skipped,
         checkpoint_skipped,
         condition_skipped,
+        expectation_failed,
         fed_by,
         retried,
         total_retries,
@@ -433,6 +458,13 @@ pub fn render(report: &Report, source: &str) -> String {
             out,
             "condition skips: {} step(s) skipped_condition (condition_false)",
             report.condition_skipped.len()
+        );
+    }
+    if !report.expectation_failed.is_empty() {
+        let _ = writeln!(
+            out,
+            "expectation failures: {} step(s) failed_expectation",
+            report.expectation_failed.len()
         );
     }
     if !report.truncated.is_empty() {
@@ -638,6 +670,24 @@ pub fn render(report: &Report, source: &str) -> String {
             );
         }
     }
+    // Only runs with expectations can have expectation
+    // failures; the section appears only then, so reports
+    // on older traces render exactly as before.
+    if !report.expectation_failed.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nexpectation-failed steps (tool succeeded, output failed expect):"
+        );
+        for rec in &report.expectation_failed {
+            let _ = writeln!(
+                out,
+                "  step {:<4} {:<14} {}",
+                rec.step,
+                rec.tool,
+                rec.detail.as_deref().unwrap_or("(no reason recorded)")
+            );
+        }
+    }
     // Only dependency-scheduled runs have skipped steps; the section
     // appears only then, so reports on older traces render exactly
     // as before.
@@ -667,6 +717,7 @@ fn tool_json(agg: &ToolLatency, total_ms: f64) -> Value {
         "budget_skipped": agg.budget_skipped,
         "checkpoint_skipped": agg.checkpoint_skipped,
         "condition_skipped": agg.condition_skipped,
+        "expectation_failed": agg.expectation_failed,
         "unknown_tool": agg.unknown_tool,
         "other": agg.other,
         "ok_rate": agg.ok_rate(),
@@ -721,6 +772,7 @@ fn report_json(report: &Report) -> Value {
         "budget_skipped_steps": report.budget_skipped.len(),
         "checkpoint_skipped_steps": report.checkpoint_skipped.len(),
         "condition_skipped_steps": report.condition_skipped.len(),
+        "expectation_failed_steps": report.expectation_failed.len(),
         "truncated_steps": report.truncated.len(),
         "total_output_original_bytes": report.total_output_original_bytes,
         "total_output_stored_bytes": report.total_output_stored_bytes,
@@ -767,6 +819,7 @@ pub struct ToolDelta {
     pub budget_skipped_delta: i64,
     pub checkpoint_skipped_delta: i64,
     pub condition_skipped_delta: i64,
+    pub expectation_failed_delta: i64,
     pub retries_delta: i64,
     pub truncated_steps_delta: i64,
     pub total_ms_delta: f64,
@@ -868,6 +921,7 @@ pub fn compare(old: &Report, new: &Report) -> Comparison {
                 budget_skipped_delta: count_delta(o.budget_skipped, n.budget_skipped),
                 checkpoint_skipped_delta: count_delta(o.checkpoint_skipped, n.checkpoint_skipped),
                 condition_skipped_delta: count_delta(o.condition_skipped, n.condition_skipped),
+                expectation_failed_delta: count_delta(o.expectation_failed, n.expectation_failed),
                 retries_delta: count_delta(o.retries, n.retries),
                 truncated_steps_delta: count_delta(o.truncated_steps, n.truncated_steps),
                 total_ms_delta: n.total_ms - o.total_ms,
@@ -969,6 +1023,18 @@ pub fn render_comparison(cmp: &Comparison, old_source: &str, new_source: &str) -
             signed_i(count_delta(
                 cmp.old.condition_skipped.len(),
                 cmp.new.condition_skipped.len()
+            ))
+        );
+    }
+    if !cmp.old.expectation_failed.is_empty() || !cmp.new.expectation_failed.is_empty() {
+        let _ = writeln!(
+            out,
+            "expectation failures: {} -> {} ({})",
+            cmp.old.expectation_failed.len(),
+            cmp.new.expectation_failed.len(),
+            signed_i(count_delta(
+                cmp.old.expectation_failed.len(),
+                cmp.new.expectation_failed.len()
             ))
         );
     }
@@ -1080,6 +1146,7 @@ pub fn render_comparison_json(cmp: &Comparison, old_source: &str, new_source: &s
                 "budget_skipped_delta": d.budget_skipped_delta,
                 "checkpoint_skipped_delta": d.checkpoint_skipped_delta,
                 "condition_skipped_delta": d.condition_skipped_delta,
+                "expectation_failed_delta": d.expectation_failed_delta,
                 "retries_delta": d.retries_delta,
                 "truncated_steps_delta": d.truncated_steps_delta,
                 "total_ms_delta": d.total_ms_delta,

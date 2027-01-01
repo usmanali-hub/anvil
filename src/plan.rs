@@ -1,4 +1,5 @@
 use crate::condition::Condition;
+use crate::expect::Expectation;
 use crate::refs::{collect_references, contains_reference};
 use serde::Deserialize;
 use serde_json::Value;
@@ -119,6 +120,25 @@ pub struct ToolCall {
     /// `condition_false` and never runs. See `condition.rs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Condition>,
+    /// Optional expectation on this step's own tool output:
+    /// `{"type": "object", "has_keys": ["path"],
+    /// "output_contains": "<text>"}`, every field present
+    /// required to hold. Checked only when the tool itself
+    /// succeeds, against the stored (capped) output the
+    /// dependents would receive; a success whose output
+    /// fails it is recorded `failed_expectation` (output
+    /// kept, reason traced), dependents skip as for any
+    /// non-ok step, and the step is never retried for it.
+    /// A tool that fails, is denied, or times out keeps its
+    /// own status unchecked. An expectation declaring no
+    /// test, an empty `has_keys` or `output_contains`, a
+    /// blank or repeated key, and `has_keys` beside a
+    /// non-object `type` are plan errors at load. Unlike a
+    /// `when` condition an expectation needs no dependency
+    /// edge, so it works in group, sequential, and
+    /// dependency plans alike. See `expect.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<Expectation>,
 }
 
 /// A plan: an ordered list of tool calls, usually produced by a model or
@@ -174,6 +194,7 @@ pub enum PlanError {
     UnknownConditionStep(usize, String),
     SelfConditionStep(usize, String),
     ConditionWithoutDependency(usize, String),
+    InvalidExpectation(usize, String),
 }
 
 impl fmt::Display for PlanError {
@@ -255,6 +276,9 @@ impl fmt::Display for PlanError {
                 "step {i} conditions on step '{id}' but does not list \
                  '{id}' in depends_on; add it so '{id}' settles first"
             ),
+            PlanError::InvalidExpectation(i, m) => {
+                write!(f, "step {i} has a malformed expect expectation: {m}")
+            }
         }
     }
 }
@@ -388,6 +412,20 @@ impl Plan {
                 }
             }
         }
+        // Expectations: the shape is checked here so a
+        // malformed one (no test declared, an empty or
+        // repeated key list, has_keys beside a non-object
+        // type) is rejected before anything runs, rather
+        // than silently testing nothing at dispatch. Whether
+        // a well-formed expectation holds is a runtime
+        // outcome, exactly as for a condition.
+        for (i, step) in self.steps.iter().enumerate() {
+            if let Some(expectation) = &step.expect {
+                if let Some(reason) = expectation.malformed_reason() {
+                    return Err(PlanError::InvalidExpectation(i, reason));
+                }
+            }
+        }
         // Output references: a step may only consume the output of
         // a step it directly depends on, listed earlier in the
         // file. The direct edge is what guarantees the referenced
@@ -508,6 +546,14 @@ impl Plan {
     /// a conditional step unconditionally in a batch.
     pub fn has_conditions(&self) -> bool {
         self.steps.iter().any(|s| s.when.is_some())
+    }
+
+    /// True when any step declares an `expect` expectation.
+    /// Expectations need no dependency edge and do not
+    /// change scheduling; this is for callers (validation
+    /// listings, summaries) that report them.
+    pub fn has_expectations(&self) -> bool {
+        self.steps.iter().any(|s| s.expect.is_some())
     }
 
     /// True when any step's args contain an output reference. A

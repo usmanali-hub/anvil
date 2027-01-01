@@ -37,6 +37,11 @@
 //!   exhaustion, and a finite `max_run_ms` warns that steps
 //!   dispatched after it elapses would be budget-skipped,
 //!   with how many a runtime outcome validation cannot time;
+//! - steps with output expectations (`expect` on the
+//!   step's own tool output) are listed with their
+//!   expectations; whether an expectation holds depends on
+//!   the tool's runtime output, which validation does not
+//!   predict, exactly as for a condition;
 //! - conditional steps (`when` on a direct dependency) are
 //!   listed with their conditions, and a step that both
 //!   conditions on a non-ok outcome and references that
@@ -77,6 +82,7 @@
 
 use crate::budget::effective_budget;
 use crate::condition::{Condition, ConditionOutcome};
+use crate::expect::Expectation;
 use crate::output::effective_cap;
 use crate::plan::Plan;
 use crate::policy::{Permission, Policy};
@@ -236,6 +242,20 @@ pub struct ConditionalStep {
     pub condition: Condition,
 }
 
+/// One step with an output expectation in a validation
+/// report: where it sits and the expectation it declares,
+/// as authored. Whether the expectation holds is a runtime
+/// outcome; validation reports the structure, not a
+/// prediction.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExpectationStep {
+    pub step: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub tool: String,
+    pub expectation: Expectation,
+}
+
 /// The result of a dry run: the plan's shape, the predicted
 /// denials, and every issue found, in a deterministic order
 /// (structural and policy findings first, then per-step
@@ -301,6 +321,16 @@ pub struct ValidationReport {
     /// passes.
     pub conditional_steps: usize,
     pub conditions: Vec<ConditionalStep>,
+    /// Steps declaring an `expect` expectation, and each
+    /// such step with its expectation as authored, in step
+    /// order. The expectations' structure (a test declared,
+    /// keys well-formed, no contradiction) is checked
+    /// structurally; whether each holds depends on the
+    /// tool's runtime output, which validation does not
+    /// predict. Policy and sandbox predictions still apply
+    /// to the step as written.
+    pub expectation_steps: usize,
+    pub expectations: Vec<ExpectationStep>,
     pub error_count: usize,
     pub warning_count: usize,
     pub issues: Vec<ValidationIssue>,
@@ -383,6 +413,28 @@ impl ValidationReport {
                     None => format!("step {} {}", entry.step, entry.tool),
                 };
                 let _ = writeln!(out, "  {label} when {}", entry.condition.describe());
+            }
+        }
+        // The expectation listing appears only when the plan
+        // has steps with expectations, so reports on other
+        // plans render as before.
+        if self.expectation_steps > 0 {
+            let _ = writeln!(
+                out,
+                "steps with expectations: {} (whether each expectation holds is a \
+                 runtime outcome; structure checked, outcome not predicted)",
+                self.expectation_steps
+            );
+            for entry in &self.expectations {
+                let label = match &entry.id {
+                    Some(id) => format!("step {} ({}) {}", entry.step, id, entry.tool),
+                    None => format!("step {} {}", entry.step, entry.tool),
+                };
+                let _ = writeln!(
+                    out,
+                    "  {label} expect {}",
+                    entry.expectation.describe()
+                );
             }
         }
         for (title, severity) in [("errors", Severity::Error), ("warnings", Severity::Warning)] {
@@ -507,6 +559,8 @@ fn empty_report(policy: &Policy) -> ValidationReport {
         predicted_budget_skips: 0,
         conditional_steps: 0,
         conditions: Vec::new(),
+        expectation_steps: 0,
+        expectations: Vec::new(),
         error_count: 0,
         warning_count: 0,
         issues: Vec::new(),
@@ -785,6 +839,7 @@ pub fn validate_plan(
     }
 
     check_conditions(&mut report, &mut push, plan, &known_ids);
+    check_expectations(&mut report, plan);
     check_budget(&mut report, &mut push, plan, policy);
 
     report.predicted_denials = denied_steps.len();
@@ -1308,6 +1363,31 @@ fn check_conditions(
         }
     }
     report.conditional_steps = report.conditions.len();
+}
+
+/// Steps with output expectations: list each `expect` as
+/// authored. The structure (a test declared, keys
+/// well-formed, `has_keys` not beside a non-object type)
+/// is checked by the same loader validation reported
+/// above as a structural error when malformed, with the
+/// step still listed here; whether the expectation holds
+/// depends on the tool's runtime output, which validation
+/// does not predict — the policy and sandbox predictions
+/// still apply to the step as written, for the case where
+/// it runs.
+fn check_expectations(report: &mut ValidationReport, plan: &Plan) {
+    for (i, step) in plan.steps.iter().enumerate() {
+        let Some(expectation) = &step.expect else {
+            continue;
+        };
+        report.expectations.push(ExpectationStep {
+            step: i,
+            id: step.id.clone(),
+            tool: step.tool.clone(),
+            expectation: expectation.clone(),
+        });
+    }
+    report.expectation_steps = report.expectations.len();
 }
 
 /// The plan's run budget against the policy ceilings, and

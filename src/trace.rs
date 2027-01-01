@@ -1,4 +1,5 @@
 use crate::condition::Condition;
+use crate::expect::Expectation;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::OpenOptions;
@@ -62,6 +63,12 @@ fn is_zero_u64(value: &u64) -> bool {
 /// primary failed from an ordinary dependent, and a step
 /// whose condition did not hold carries status
 /// `skipped_condition` and skip reason `condition_false`.
+/// A step declaring an `expect` expectation carries it as
+/// authored, and a step whose tool succeeded but whose
+/// stored output failed it carries status
+/// `failed_expectation` with `expectation_failure` naming
+/// every check that failed (the output itself is never in
+/// the trace, as ever).
 /// All of these fields are omitted when absent, so
 /// traces of plans without dependencies, references, retries,
 /// or a budget keep their earlier shape exactly, and a step
@@ -83,6 +90,15 @@ pub struct TraceRecord {
     /// on conditional steps.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<Condition>,
+    /// The step's `expect` expectation as authored, present
+    /// only on steps declaring one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation: Option<Expectation>,
+    /// Why the stored output failed the expectation, naming
+    /// every check that failed, present only on a
+    /// `failed_expectation` step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation_failure: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub resolved_from: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

@@ -1,5 +1,6 @@
 use crate::budget::{effective_budget, BudgetExhausted, BudgetState};
 use crate::condition::Condition;
+use crate::expect::Expectation;
 use crate::checkpoint::{
     load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord, CheckpointWriter,
 };
@@ -55,6 +56,17 @@ pub enum StepStatus {
     /// case they are decided by that condition. See
     /// `condition.rs`.
     SkippedCondition,
+    /// The tool succeeded but its stored output failed the
+    /// step's `expect` expectation (see `expect.rs`). The
+    /// stored output is kept as the result and the outcome
+    /// carries the failure reason naming every check that
+    /// failed; dependents skip as for any non-ok step, a
+    /// dependent may condition on it with the
+    /// `expectation_failed` outcome word, and the step is
+    /// never retried for it. Its own summary count, never
+    /// folded into `failed`: the tool did not fail, its
+    /// answer was the wrong shape.
+    FailedExpectation,
 }
 
 impl StepStatus {
@@ -69,6 +81,7 @@ impl StepStatus {
             StepStatus::SkippedBudget => "skipped_budget",
             StepStatus::SkippedCheckpoint => "skipped_checkpoint",
             StepStatus::SkippedCondition => "skipped_condition",
+            StepStatus::FailedExpectation => "failed_expectation",
         }
     }
 }
@@ -87,6 +100,22 @@ pub struct StepOutcome {
     /// on conditional steps, in the outcome and the trace.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<Condition>,
+    /// The step's `expect` expectation as authored, present
+    /// only on steps declaring one, in the outcome and the
+    /// trace, whatever the step's final status: a denied or
+    /// skipped step's expectation was declared even though
+    /// it was never checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation: Option<Expectation>,
+    /// Why the stored output failed the step's expectation,
+    /// naming every check that failed, present only on a
+    /// `failed_expectation` step, in the outcome and the
+    /// trace. The detail carries the same reason with an
+    /// `expectation failed:` prefix; this field is the
+    /// machine-readable form a scorer can gate on without
+    /// parsing the detail.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expectation_failure: Option<String>,
     /// Ids of earlier steps whose outputs were substituted into
     /// this step's args at dispatch, deduplicated in first-use
     /// order. Empty when the step ran on literal args, and when
@@ -200,6 +229,13 @@ pub struct RunSummary {
     /// failed or into dependency skips: a fallback that
     /// correctly did not run is not a failure.
     pub steps_condition_skipped: usize,
+    /// Steps whose tool succeeded but whose stored output
+    /// failed the step's `expect` expectation
+    /// (`failed_expectation`). Their own count, never
+    /// folded into `steps_failed`: the tool did not fail,
+    /// its answer was the wrong shape, and a caller gating
+    /// on the summary must be able to tell the two apart.
+    pub steps_expectation_failed: usize,
     /// The first checkpoint write failure, if any. The run
     /// itself completed, but its checkpoint may be missing
     /// records, so a later resume could re-run steps this
@@ -393,6 +429,20 @@ impl Runtime {
     /// `skipped_dependency` unless their own `when` targets
     /// its skipped outcome.
     ///
+    /// A step may declare an `expect` expectation on its
+    /// own tool output (see `expect.rs`): a JSON type word,
+    /// required top-level object keys, and/or a substring of
+    /// the stored output, every field present required to
+    /// hold. It is checked only when the tool succeeds,
+    /// against the stored (capped) output dependents would
+    /// receive; a success whose output fails it is recorded
+    /// `failed_expectation` with the output kept and the
+    /// reason traced, dependents skip as for any non-ok
+    /// step, and it is never retried. A tool that fails, is
+    /// denied, or times out keeps its own status unchecked.
+    /// Expectations need no dependency edge and work in
+    /// every scheduling mode.
+    ///
     /// The run budget (policy `max_run_ms` / `max_tool_calls`,
     /// tightened by any smaller plan declaration, never
     /// widened; see `budget.rs`) is checked at dispatch: a
@@ -543,9 +593,11 @@ impl Runtime {
         let steps_budget_skipped = count(StepStatus::SkippedBudget);
         let steps_checkpoint_skipped = count(StepStatus::SkippedCheckpoint);
         let steps_condition_skipped = count(StepStatus::SkippedCondition);
+        let steps_expectation_failed = count(StepStatus::FailedExpectation);
         // Unknown-tool steps count as failed, as before; skipped
-        // steps (dependency and budget alike) are their own
-        // counts, never folded into failed.
+        // steps (dependency and budget alike) and
+        // expectation-failed steps are their own counts, never
+        // folded into failed.
         let steps_failed = outcomes.len()
             - steps_ok
             - steps_denied
@@ -553,7 +605,8 @@ impl Runtime {
             - steps_skipped
             - steps_budget_skipped
             - steps_checkpoint_skipped
-            - steps_condition_skipped;
+            - steps_condition_skipped
+            - steps_expectation_failed;
         let steps_retried = outcomes.iter().filter(|o| o.attempts.len() > 1).count();
         let steps_truncated = outcomes
             .iter()
@@ -576,6 +629,7 @@ impl Runtime {
             steps_truncated,
             steps_checkpoint_skipped,
             steps_condition_skipped,
+            steps_expectation_failed,
             checkpoint_error: checkpoint.error,
             total_latency_ms: started.elapsed().as_secs_f64() * 1000.0,
             outcomes,
@@ -1325,6 +1379,11 @@ impl Runtime {
             latency_ms,
             depends_on: call.depends_on.clone(),
             condition: call.when.clone(),
+            expectation: call.expect.clone(),
+            // Filled in by `run_step_guarded` from the final
+            // attempt when its output failed the expectation;
+            // every other outcome omits it.
+            expectation_failure: None,
             resolved_from,
             // Filled in by `run_step_guarded` for steps that ran;
             // a step resolved without running (skipped, or its
@@ -1391,6 +1450,8 @@ impl Runtime {
             latency_ms: outcome.latency_ms,
             depends_on: call.depends_on.clone(),
             condition: outcome.condition.clone(),
+            expectation: outcome.expectation.clone(),
+            expectation_failure: outcome.expectation_failure.clone(),
             resolved_from: outcome.resolved_from.clone(),
             // Every attempt is traced, but only a retried step
             // carries the list: a single attempt is the record
@@ -1467,6 +1528,7 @@ impl Runtime {
                     result: None,
                     output_info: None,
                     detail: Some(format!("tool '{}' panicked", call.tool)),
+                    expectation_failure: None,
                     retryable: true,
                 },
             };
@@ -1520,6 +1582,7 @@ impl Runtime {
             args_hash(args),
         );
         outcome.attempts = attempts;
+        outcome.expectation_failure = final_attempt.expectation_failure;
         if let Some(info) = final_attempt.output_info {
             outcome.output_original_bytes = Some(info.original_bytes);
             outcome.output_stored_bytes = Some(info.stored_bytes);
@@ -1536,7 +1599,11 @@ impl Runtime {
     /// can be transient, but a permission denial (policy or
     /// sandbox), an unknown tool, and bad arguments would end
     /// the same way on every attempt with the same args, so
-    /// retrying them would only repeat a known answer.
+    /// retrying them would only repeat a known answer. An
+    /// expectation failure is not retryable either: the tool
+    /// succeeded, and re-running the identical call to hope
+    /// for a different output shape would repeat its side
+    /// effects (see `expect.rs`).
     fn run_attempt(&self, call: &ToolCall, args: &Value) -> AttemptOutcome {
         let done = |status: StepStatus,
                     result: Option<Value>,
@@ -1546,6 +1613,7 @@ impl Runtime {
             result,
             output_info: None,
             detail,
+            expectation_failure: None,
             retryable,
         };
         // An output the tool produced, held to the effective
@@ -1562,10 +1630,29 @@ impl Runtime {
                 result: Some(stored),
                 output_info: Some(info),
                 detail,
+                expectation_failure: None,
                 retryable,
             }
         };
 
+        // A malformed expectation in a programmatically built
+        // plan (the loader rejects these) fails the step
+        // without running the tool, rather than running it
+        // unchecked or checking it against a test that
+        // declares nothing.
+        if let Some(expectation) = &call.expect {
+            if let Some(reason) = expectation.malformed_reason() {
+                return done(
+                    StepStatus::Failed,
+                    None,
+                    Some(format!(
+                        "malformed expect expectation: {reason}; step not run \
+                         (plan was not validated)"
+                    )),
+                    false,
+                );
+            }
+        }
         let tool = match self.registry.get(&call.tool) {
             Some(t) => t,
             None => {
@@ -1591,7 +1678,29 @@ impl Runtime {
             );
         }
         match tool.run(args, &self.sandbox, &self.policy, call.timeout_ms) {
-            Ok(value) => capped(StepStatus::Ok, value, None, false),
+            Ok(value) => {
+                let mut outcome = capped(StepStatus::Ok, value, None, false);
+                // The expectation is checked against the
+                // stored (capped) output, the value
+                // dependents would receive, and only on
+                // success: every other outcome keeps its own
+                // status below, unchecked. A failure here
+                // keeps the stored output as the result, so
+                // what the tool actually produced stays
+                // visible in the summary and the checkpoint,
+                // and is never retried.
+                if let Some(expectation) = &call.expect {
+                    if let Some(stored) = &outcome.result {
+                        if let Err(reason) = expectation.check(stored) {
+                            outcome.status = StepStatus::FailedExpectation;
+                            outcome.detail =
+                                Some(format!("expectation failed: {reason}"));
+                            outcome.expectation_failure = Some(reason);
+                        }
+                    }
+                }
+                outcome
+            }
             Err(ToolError::Denied(m)) => done(StepStatus::Denied, None, Some(m), false),
             Err(ToolError::BadArgs(m)) => done(
                 StepStatus::Failed,
@@ -1622,6 +1731,9 @@ struct AttemptOutcome {
     /// present exactly when `result` is.
     output_info: Option<OutputInfo>,
     detail: Option<String>,
+    /// Why the stored output failed the step's expectation,
+    /// present only when `status` is `FailedExpectation`.
+    expectation_failure: Option<String>,
     /// True only for a failure or a timeout: the outcomes a
     /// retry could plausibly change.
     retryable: bool,

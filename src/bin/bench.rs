@@ -104,6 +104,14 @@
 //!    unconditional (the saving is steps never dispatched,
 //!    counts asserted). Process CPU, interleaved, median
 //!    and range over repeats.
+//! 15. Output expectations: a 1000-step dependency chain of
+//!    list_dir steps with no expectation against the same
+//!    chain carrying `expect` type object + has_keys on
+//!    every step, and the same chain carrying all three
+//!    checks (output_contains serializes the stored output
+//!    per step). Every expectation holds, so the difference
+//!    is the checking work. Process CPU, interleaved,
+//!    median and range over repeats, counts asserted.
 
 use anvil::checkpoint::CheckpointOptions;
 use anvil::output::cap_output;
@@ -1463,6 +1471,83 @@ fn bench_conditional() {
     }
 }
 
+fn bench_expectation() {
+    let ws = std::env::temp_dir().join("anvil-bench-expectation-ws");
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("bench.txt"), "payload\n").unwrap();
+    let runtime = Runtime::new(builtin_tools(), &ws, Policy::permissive()).unwrap();
+
+    // Overhead when the expectation holds: a 1000-step
+    // list_dir chain (each step depends on the previous)
+    // three ways — no expectation, `expect` type object +
+    // has_keys on the step's own output, and all three
+    // checks together, where output_contains serializes
+    // the stored output per step. Process CPU, interleaved
+    // with rotating order, median and range over repeats;
+    // counts asserted every run.
+    let chain = |name: &str, expect: Option<Value>| -> Plan {
+        let mut steps: Vec<Value> = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let mut step = json!({
+                "id": format!("s{i}"),
+                "tool": "list_dir",
+                "args": {"path": "."},
+            });
+            if i > 0 {
+                step["depends_on"] = json!([format!("s{}", i - 1)]);
+            }
+            if let Some(expect) = &expect {
+                step["expect"] = expect.clone();
+            }
+            steps.push(step);
+        }
+        Plan::from_str(&json!({"name": name, "steps": steps}).to_string()).unwrap()
+    };
+    let chain_plans = [
+        chain("bench-expectation-chain-plain", None),
+        chain(
+            "bench-expectation-chain-type-keys",
+            Some(json!({"type": "object", "has_keys": ["path", "entries"]})),
+        ),
+        chain(
+            "bench-expectation-chain-all",
+            Some(json!({
+                "type": "object",
+                "has_keys": ["path", "entries"],
+                "output_contains": "entries",
+            })),
+        ),
+    ];
+    let chain_labels = [
+        "1000-step chain, no expectation (baseline)",
+        "1000-step chain, expect type + has_keys",
+        "1000-step chain, expect type + has_keys + contains",
+    ];
+    let repeats = 21;
+    let mut cpu: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for repeat in 0..repeats {
+        for slot in 0..3 {
+            let side = (repeat + slot) % 3;
+            let cpu_started = cpu_now_ms();
+            let summary = runtime.run(&chain_plans[side], None);
+            cpu[side].push(cpu_now_ms() - cpu_started);
+            assert_eq!(summary.steps_ok, 1000, "expectation chain bench step failed");
+            assert_eq!(summary.steps_expectation_failed, 0);
+        }
+    }
+    println!(
+        "\nexpectation overhead, 1000-step list_dir chain, expectation holds, median of {repeats} interleaved runs, full runtime path"
+    );
+    for side in 0..3 {
+        let (median, lo, hi) = median_range(cpu[side].clone());
+        println!(
+            "{:<52} {:>8.3} ms CPU   range {:.3}-{:.3} ms CPU",
+            chain_labels[side], median, lo, hi
+        );
+    }
+}
+
 fn bench_hash() {
     let ws = std::env::temp_dir().join("anvil-bench-hash-ws");
     let _ = std::fs::remove_dir_all(&ws);
@@ -1617,6 +1702,9 @@ fn main() {
     }
     if want("conditional") {
         bench_conditional();
+    }
+    if want("expectation") {
+        bench_expectation();
     }
     if want("hash") {
         bench_hash();

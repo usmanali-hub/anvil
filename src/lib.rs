@@ -76,6 +76,7 @@
 pub mod budget;
 pub mod checkpoint;
 pub mod condition;
+pub mod expect;
 pub mod output;
 pub mod plan;
 pub mod policy;
@@ -92,6 +93,7 @@ pub mod validate;
 pub use budget::{effective_budget, BudgetExhausted, BudgetState, RunBudget};
 pub use checkpoint::{load_checkpoint, CheckpointError, CheckpointOptions, CheckpointRecord};
 pub use condition::{Condition, ConditionOutcome};
+pub use expect::{Expectation, OutputType};
 pub use plan::{Plan, PlanError, ToolCall};
 pub use report::{compare, summarize, Comparison, Report, ToolDelta, ToolLatency};
 pub use output::{cap_output, effective_cap, OutputInfo};
@@ -100,6 +102,6 @@ pub use runtime::{RunSummary, Runtime, StepOutcome, StepStatus};
 pub use sha256::{sha256, sha256_hex, Sha256};
 pub use tools::{builtin_tools, Tool, ToolError, ToolRegistry, ToolSpec};
 pub use validate::{
-    validate_plan, validate_plan_text, ConditionalStep, IssueKind, Severity, ValidationIssue,
-    ValidationReport,
+    validate_plan, validate_plan_text, ConditionalStep, ExpectationStep, IssueKind, Severity,
+    ValidationIssue, ValidationReport,
 };
